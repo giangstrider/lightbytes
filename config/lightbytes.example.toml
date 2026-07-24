@@ -1,0 +1,32 @@
+# LightBytes pipeline configuration — see DESIGN.md §12.
+# A 20-line config replicates a database; defaults are the product.
+
+[source.postgres]
+dsn         = "postgres://replicator@prod-db:5432/app"
+publication = "lightbytes_pub"
+slot        = "lightbytes_main"
+
+[sink.postgres]
+dsn = "postgres://loader@replica-db:5432/replica"
+
+# [sink.snowflake]
+# account   = "acme-prod"
+# user      = "LIGHTBYTES"
+# key_file  = "/etc/lightbytes/rsa_key.p8"
+# database  = "ANALYTICS"
+# schema    = "RAW"
+# stage     = "s3://acme-stage/lightbytes/"
+# mode      = "file"            # file | streaming
+# merge_interval = "5m"         # cost/freshness knob
+
+[tables]
+include = ["public.*"]
+exclude = ["public.audit_log"]
+
+# projection pushdown: don't ship bytes through the walsender — the one
+# resource that cannot scale
+# [tables.columns]
+# "public.users" = { exclude = ["password_hash", "raw_payload"] }
+
+[limits]
+memory = "auto"               # 70% cgroup | min(4GiB, 25% RAM)

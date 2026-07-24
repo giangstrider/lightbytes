@@ -2,7 +2,9 @@
 
 **A single-binary, C++ data-movement engine. Postgres WAL CDC + parallel snapshot → Postgres and Snowflake. Built to be 10–100× lighter than Airbyte/Fivetran and as fast as the source allows.**
 
-> Status: v1 architecture, pre-implementation.
+**North star: be to data movement what DuckDB is to analytics.** DuckDB proved that one process on one machine, engineered with hardware sympathy, covers the overwhelming majority of real analytics workloads — no cluster, no services, larger-than-memory by design. LightBytes applies the same thesis to replication: one small static binary (target < 50 MB) that moves TB-scale datasets and unbounded change streams on a single machine, in bounded memory, with graceful out-of-core spill at every stateful point, and true streaming semantics — incremental, watermarked progress over an unbounded totally-ordered input, never load-everything-then-write.
+
+> Status: v1 architecture, pre-implementation. Revised after a 4-lens performance audit (see [docs/qa/Q&A-2026-07-24.md](docs/qa/Q&A-2026-07-24.md)): the catch-up/drain regime is now a first-class design regime alongside steady state, and two Snowflake economics errors are corrected.
 > Supporting research digests: [docs/research/](docs/research/) (competitive analysis, protocol notes, SIMD budgets, architecture panel).
 
 ---
@@ -44,9 +46,10 @@ Derived from Polars ("I wrote one of the fastest DataFrame libraries") and DuckD
 5. **Contention-free parallelism.** Thread-owned state, SPSC rings, thread-local sink state merged at boundaries (DuckDB's Sink/Combine pattern). No shared mutable state, no locks on the data path.
 6. **Interpreted, type-specialized execution — no JIT.** Per-column conversion plans (Postgres type → canonical vector → sink format) are resolved once per relation epoch into function-pointer tables; inner loops are tight enough for auto-vectorization + highway kernels. Fits a static binary; no LLVM.
 7. **Ordering is the constraint that shapes parallelism.** The WAL is totally ordered; commit order must be preserved. Parallelism lives on orthogonal axes: the snapshot (embarrassingly parallel), per-sink encoders, uploads, and (opt-in) per-table apply.
-8. **Bounded memory, explicit backpressure.** Fixed global budget, spill for the one truly stateful component (large in-flight transactions), and deliberate, loudly-metered slot lag as the pressure valve — never OOM, never unbounded queues.
+8. **Larger-than-memory by design, explicit backpressure.** A fixed global budget with graceful disk spill at *every* stateful point — in-flight transaction staging, the sealed-batch queues of every sink, and the Snowflake upload spool — so dataset size, transaction size, and sink outages are bounded by disk, not RAM (DuckDB's out-of-core discipline applied to a stream). Backpressure beyond spill is deliberate, loudly-metered slot lag — never OOM, never unbounded queues.
 9. **Correctness invariant above all:** *the destination is the sole authority on what it has durably applied.* The replication slot advances only to `min(sink durable LSNs)`; `confirmed_flush_lsn` is never trusted for dedup (slot state can rewind after a publisher crash — it persists only at checkpoints).
 10. **Defaults are the product.** A 20-line config replicates a database. Every failure mode an operator will hit (slot bloat, schema drift, missing replica identity) has a designed state machine, a metric, and a remediation message — not a stack trace.
+11. **Two regimes, one pipeline: tail and drain.** Steady state (tail) wants small batches and low latency; catch-up after downtime (drain) replays WAL at disk speed and wants everything big. Every sizing decision — seals, group commits, file sizes, thread counts, merge cadence — is a *function of observed slot lag*, not a constant. Static sizing tuned for the tail becomes the ceiling during drain, which is exactly when speed decides how much WAL piles up on the customer's primary.
 
 ---
 
@@ -55,7 +58,7 @@ Derived from Polars ("I wrote one of the fastest DataFrame libraries") and DuckD
 - **Source:** Postgres 13–17 (managed services included: RDS/Aurora/Cloud SQL/Azure). Logical replication via `pgoutput` only (in-core, binary, works everywhere; wal2json/test_decoding rejected).
 - **Sinks:** Postgres (13+, MERGE fast path on 15+) and Snowflake (file mode + Snowpipe Streaming).
 - **Modes:** initial parallel snapshot, continuous CDC, snapshot→CDC gapless handoff, per-table resync.
-- **Non-goals for v1:** transforms (EL, not ETL), other sources, two-phase-commit decoding, distributed operation. One process per pipeline; scale-out later.
+- **Non-goals by conviction (not just for v1):** transforms (EL, not ETL) and distributed operation — single-machine is the design point, exactly as with DuckDB; one process owns one pipeline, and fleets scale horizontally by running many. Non-goals for v1 specifically: other sources, two-phase-commit decoding.
 
 ---
 
@@ -72,7 +75,7 @@ flowchart LR
     R1 --> E2[Snowflake encoders ×2\nCSV+zstd / NDJSON]
     E1 --> C1[Committer\nstaging+MERGE+watermark txn]
     E2 --> U[Uploader pool ×4\ncurl-multi → stage/REST]
-    U --> C2[Committer\nCOPY INTO / appendRows]
+    U --> C2[Committer\ninsertFiles / COPY INTO / appendRows]
     C1 -->|durable LSN| FB[atomic flushed-LSN]
     C2 -->|durable LSN| FB
     FB -->|Standby Status Update\n10s timer on T0| PG
@@ -84,8 +87,8 @@ flowchart LR
 | Thread | Role | Rationale |
 |---|---|---|
 | **T0 Receiver** | Owns the single, never-reconnected replication connection. Frame classification, keepalive replies, Standby Status Updates on an independent 10 s timer (immediately on `replyRequested`), reading an atomic flushed-LSN published by committers. Does **no parsing**. | Reconnecting re-reads WAL from `restart_lsn` — PeerDB measured minutes-to-hours of lag from routine reconnects. T0 never blocks on rings (backpressure = stop reading the socket), so keepalives always beat `wal_sender_timeout` (60 s default) even when a sink stalls. |
-| **T1 Decode/Pivot** | Zero-copy pgoutput parse, relation cache + schema epochs, per-xid staging (with spill) for streamed transactions, row→columnar pivot into ColumnBatches. | Parse is memcpy-bound; the walsender is the ceiling, so fusing parse+pivot on one thread is free. A second decode thread stays a config option. |
-| **T2..Tk Sink encoders** | Per-sink, thread-owned disjoint per-table state (no locks). Snowflake encoder pool default 2 — zstd at ~0.5–0.8 GB/s/core is the CPU bottleneck; scale by adding streams, never by multithreading one zstd context. | |
+| **T1 Decode/Pivot** | Zero-copy pgoutput parse, relation cache + schema epochs, per-xid staging (with spill) for streamed transactions, row→columnar pivot into ColumnBatches. | Parse is memcpy-bound; at the steady-state walsender ceiling, fusing parse+pivot on one thread is free. During drain, the controller auto-engages a second decode thread (parse/pivot split over an SPSC ring) — a static config flag would never be set before the outage that needs it. |
+| **T2..Tk Sink encoders** | Per-sink, thread-owned disjoint per-table state (no locks). Snowflake encoder pool default 2 — zstd at ~0.5–0.8 GB/s/core is the CPU bottleneck; scale by adding streams, never by multithreading one zstd context. | Pool auto-scales under drain (controller), bounded by the core budget — 2 encoders cap at ~1–1.6 GB/s, fine for the tail, a ceiling during backlog drain. |
 | **Committers** | One per sink connection: staging/MERGE/watermark transaction (PG) or COPY INTO/appendRows (Snowflake); publishes durable LSN. Single writer connection default = cross-table commit-order consistency. `parallel_apply=per_table` opt-in with a documented consistency downgrade. | |
 | **Uploader pool** | 4 threads, curl-multi (network-bound). | |
 | **Ta Admin** | HTTP listener, `pg_replication_slots` poller (15 s), schema-evolution barrier coordination. | |
@@ -94,6 +97,22 @@ Rings are rigtorp-style SPSC: cache-line-padded head/tail + cached opposing indi
 
 I/O: epoll/kqueue default; io_uring is a runtime-detected optional backend (Docker's default seccomp profile blocks it — it must never be the only path).
 
+### The drain controller
+
+One small feedback loop implements principle 11 (the performance audit traced eight separate findings to the same root: static sizing in a two-regime system). Its inputs already exist — slot lag (15 s poller), ring occupancy, sink commit latency. When lag exceeds a threshold it scales the pipeline toward throughput; as lag approaches zero it decays back to latency settings:
+
+| Knob | Tail (steady state) | Drain (catch-up) |
+|---|---|---|
+| Batch seal | 4096 rows / 8 MB / 200 ms | up to 64–128 MB, linger off |
+| PG group commit | 50 k rows / 500 ms | up to 250 k–1 M rows (budget-bounded) — per-PK dedup collapses hot-key backlogs superlinearly with window size |
+| Snowflake CDC files | ~32 MB | grow toward 100–250 MB (the COPY/load-parallelism sweet spot) |
+| Decode threads | 1 (fused) | 2 (parse/pivot split) |
+| Encoder pool | 2 | up to core budget |
+| Normalize MERGE | every `merge_interval` | deferred until near-tail, then one MERGE |
+| Memory budget | configured default | may borrow up to a configured drain ceiling |
+
+Latency during drain is already lost by definition; the controller trades it for exactly what drain needs — fewer fixed costs per byte and bigger dedup windows. Guardrails: monotonic knob maps with hysteresis, every active value exported as a metric, and `--static-sizing` pins tail values for operators who want determinism.
+
 ---
 
 ## 5. Data plane
@@ -101,7 +120,8 @@ I/O: epoll/kqueue default; io_uring is a runtime-detected optional backend (Dock
 ### 5.1 Memory model
 
 - **Receive arenas:** 1 MiB blocks, 64-byte aligned, with 64 bytes of readable tail padding (simdjson lesson: the fastest kernels over-read; unpadded buffers segfault intermittently on page boundaries). Intrusive refcounts; sealed batches pin the blocks their string cells point into; blocks recycle at refcount zero.
-- **Global budget:** 70 % of the cgroup limit when one exists (dedicated container), else `min(1 GiB, 25 % host RAM)` (shared host). At 80 % of budget the receiver stops reading the socket. The pressure valve is deliberate, loudly-metered slot lag — never OOM.
+- **Global budget:** 70 % of the cgroup limit when one exists (dedicated container), else `min(4 GiB, 25 % host RAM)` (shared host — the audit showed a 1 GiB cap gave single-digit *seconds* of burst absorption on large hosts while 25 % was already the real guardrail). At 80 % of budget, sealed batches overflow to disk spool; only at the spool cap does the receiver stop reading the socket. The pressure-valve order is deliberate: RAM → local disk → loudly-metered slot lag — never OOM.
+- **Sealed-batch spool, all sinks:** one bounded spool mechanism serves in-flight transaction staging, Snowflake outages, *and the ordinary sealed-batch queues of every sink* — batches are immutable and refcounted, so serializing them is mechanical. A slow Postgres target costs local disk, not customer-primary WAL (the v0 draft gave Snowflake a spool but not the PG path — an asymmetry with no rationale). This is what makes larger-than-memory a property of the whole pipeline, not just of big transactions.
 - **Zero-copy discipline:** pgoutput cell payloads are `(ptr, len)` spans into the receive arena; the single copy happens at pivot time, fused with the big-endian byteswap (highway kernel). C++ has no borrow checker, so buffer lifetime is enforced by convention + tooling: const-only views after seal, ASan/TSan on every CI test, and a pgoutput parser fuzz target from day one. This is budgeted as first-class engineering, not a nice-to-have — zero-copy use-after-free is our top self-inflicted risk.
 
 ### 5.2 ColumnBatch
@@ -120,11 +140,11 @@ Arrow-compatible columnar batch, the universal currency:
 4096 rows  |  8 MB  |  200 ms linger  |  source-txn boundary  |  schema-epoch change
 ```
 
-4096 rows × ~2 KB rows ≈ 8 MB keeps the per-batch working set L2/L3-resident; interpreted-execution dispatch cost is amortized above ~1 k rows.
+4096 rows × ~2 KB rows ≈ 8 MB keeps the per-batch working set L2/L3-resident; interpreted-execution dispatch cost is amortized above ~1 k rows. These are *tail* values — the drain controller (§4) scales them up during catch-up. For many-table schemas (hundreds of quiet tables emitting 5-row timer batches would pay ~200× worse amortization), cold tables coalesce into shared multi-relation trickle batches with an adaptive linger (up to 1–2 s, bounded by the lag SLO); hot tables keep 200 ms.
 
 ### 5.3 Large transactions
 
-Negotiate pgoutput `streaming=on` (protocol v2, PG14+): large in-progress transactions stream in interleaved per-xid chunks instead of spilling on the publisher (and it turns O(N²) re-decoding of overlapping long transactions into O(N)). Client side: per-xid staging under a **shared budget** (default 40 % of global budget) with zstd-framed disk spill, cap 10 GiB. `Stream Abort` may abort a *sub*transaction — we discard exactly that subXid's buffered changes, nothing more. A single 100 M-row bulk UPDATE is the canonical OOM vector for CDC readers; this is the designed path for it.
+Negotiate pgoutput `streaming=on` (protocol v2, PG14+): large in-progress transactions stream in interleaved per-xid chunks instead of spilling on the publisher (and it turns O(N²) re-decoding of overlapping long transactions into O(N)). Client side: per-xid staging under a **shared budget** (default 40 % of global budget) with disk spill, cap 10 GiB. Spill frames are lz4 (or raw), written by a dedicated low-priority spill thread fed over an SPSC ring — never zstd on the decode thread: spill is written once and read once, sequentially, on local disk, and burning the decode core to compress it during the exact burst that causes spilling would halve decode throughput at the worst possible moment. `Stream Abort` may abort a *sub*transaction — we discard exactly that subXid's buffered changes, nothing more. A single 100 M-row bulk UPDATE is the canonical OOM vector for CDC readers; this is the designed path for it.
 
 ---
 
@@ -157,11 +177,11 @@ The snapshot is where PeerDB's 16× over Airbyte actually came from. Copy it who
 
 1. `CREATE_REPLICATION_SLOT ... SNAPSHOT 'export'` — the creating connection then sits **idle** (the exported snapshot dies if it runs any command).
 2. Partition every table into CTID ranges from a **relpages-derived block heuristic** (~500 k rows/partition; never `COUNT(*)` — PeerDB's original COUNT-based planner took 7+ hours on TB-scale tables; the block heuristic takes under a second). CTID ranges read heap pages in on-disk order: sequential I/O, no index needed, per-partition retry.
-3. N workers (default 4 — primary-safe; throughput plateaus ~8 on source network anyway) each run `BEGIN ISOLATION LEVEL REPEATABLE READ; SET TRANSACTION SNAPSHOT '...'; COPY (FORMAT binary) ...` — all perfectly consistent with `consistent_point`.
+3. N workers each run `BEGIN ISOLATION LEVEL REPEATABLE READ; SET TRANSACTION SNAPSHOT '...'; COPY (FORMAT binary) ...` — all perfectly consistent with `consistent_point`. **Default 8 workers** (the measured plateau — a default of 4 was leaving ~2× wall-clock on the table) reached by an adaptive ramp: start at 4, watch per-worker COPY throughput and source load signals, climb while marginal MB/s still rises; auto-raise the ceiling (16–48) when the source is a read replica.
 4. Per-partition completion recorded in local SQLite (non-authoritative scratch), mirrored to the destination — a killed 40-hour snapshot resumes at the partition level, not from zero (Airbyte's 83 h run first died at a 72 h timeout).
-5. `START_REPLICATION` at `consistent_point`. Idempotent sinks absorb any boundary overlap. Nothing lost, nothing duplicated.
+5. **CDC starts concurrently with the snapshot, not after it:** `START_REPLICATION` at `consistent_point` begins as soon as the workers have pinned their transactions, journaling changes while the parallel COPY runs (coarse-grained DBLog-style interleaving — the idempotent MERGE/QUALIFY machinery already resolves snapshot-vs-CDC overlap per key). This bounds slot WAL retention to near zero instead of snapshot-duration: a 12 h snapshot on a busy source would otherwise pin 0.4–2 TB of WAL on the primary and then drain it through the single-threaded walsender for hours more. Nothing lost, nothing duplicated.
 
-Postgres-target bulk path: COPY BINARY directly into final tables; docs recommend dropping indexes and raising `maintenance_work_mem`/`max_wal_size` for the load.
+Postgres-target bulk path: COPY BINARY directly into final tables with **automated index management** (default-on for tool-created targets, opt-in for pre-existing ones): capture index/constraint DDL into the resume ledger, drop secondary indexes, COPY, rebuild in parallel with boosted `maintenance_work_mem`. Indexes are the dominant target-side slowdown (2–5× on multi-index tables), and guidance the median user won't follow is not a mechanism. Session-level tuning is applied automatically where permissions allow and surfaced by `check` otherwise.
 
 **Per-table resync** (also the recovery path for slot invalidation and incompatible type changes): build a shadow table via the snapshot machinery while CDC continues journaling, then atomically swap. No pipeline downtime.
 
@@ -183,32 +203,40 @@ On restart: resume from `min(sink watermarks)`; each sink drops events ≤ its o
 
 ## 9. Postgres sink
 
-Per group-commit batch (≤ 50 k rows / 500 ms linger, whole source transactions only, single writer connection):
+Per group-commit batch (tail: ≤ 50 k rows / 500 ms linger; drain: controller-scaled toward 1 M rows — whole source transactions only, single writer connection):
 
 1. **Per-PK dedup, keep-last in `(commit_lsn, txn_seq)` order** — at sink-apply time, PG sink only (the Snowflake journal must receive *all* rows; its dedup happens in the MERGE). Mandatory: MERGE errors with "cannot affect row a second time" on duplicate keys.
-2. **COPY BINARY** from column buffers (binary cells pass through undecoded) into persistent **UNLOGGED staging tables** (tool-private schema, `autovacuum off`, TRUNCATE per batch — persistent UNLOGGED beats temp tables, which churn catalogs at batch frequency; UNLOGGED is safe *only* for staging since data is replayable from the slot). COPY bypasses parser/planner and emits ~1.7× less WAL than INSERTs; TigerData measured binary COPY ≥ 3.6× the slowest method and "unbeatable" above ~10 k-row batches.
-3. One **MERGE** per table (PG15+):
+2. **PK-sort the deduped batch** (highway `vqsort` on the key column — the German-string 4-byte prefix exists for exactly this compare-without-dereference pattern). The MERGE then probes the target btree in ascending key order — each leaf page touched once, sequential readahead effective — instead of up to 50 k random probes into a cold index. One in-cache pass over keys the dedup hash already touched; benefits every batch, biggest effect under drain.
+3. **COPY BINARY** from column buffers (binary cells pass through undecoded) into persistent **UNLOGGED staging tables** (tool-private schema, `autovacuum off`, TRUNCATE per batch — persistent UNLOGGED beats temp tables, which churn catalogs at batch frequency; UNLOGGED is safe *only* for staging since data is replayable from the slot). COPY bypasses parser/planner and emits ~1.7× less WAL than INSERTs; TigerData measured binary COPY ≥ 3.6× the slowest method and "unbeatable" above ~10 k-row batches.
+4. One **MERGE** per table (PG15+):
    - `WHEN MATCHED AND op='D' THEN DELETE`
    - `WHEN MATCHED THEN UPDATE SET col = CASE WHEN unchanged_mask THEN target.col ELSE staged.col END` ← TOAST protection: unchanged-TOAST cells never overwrite real data
    - `WHEN NOT MATCHED AND op<>'D' THEN INSERT`
    - PG13/14 fallback: `DELETE USING` + `INSERT ... ON CONFLICT DO UPDATE`.
-4. `UPDATE lightbytes.apply_progress ...` → `COMMIT`, with `session_replication_role='replica'` (no trigger/FK firing, like native apply).
+5. `UPDATE lightbytes.apply_progress ...` → `COMMIT`, with `session_replication_role='replica'` (no trigger/FK firing, like native apply).
 
 TRUNCATE + MERGE + watermark statements are pipelined (`PQpipelineSync`) across tables to hide RTT; COPY never runs inside pipeline mode (protocol restriction). Batches < 1 k rows skip staging entirely — pipelined prepared statements beat COPY setup below that. Group commit — many source transactions per target transaction — is the single biggest structural win over native logical replication apply (one commit per source txn, row-at-a-time) and over Debezium's JDBC sink (~2.3 k events/s).
 
 MERGE lacks speculative insertion, so LightBytes is documented as the sole writer to target tables; a retry loop handles stray unique violations. No-PK tables: append-only/soft-delete mode, or RI FULL + PG16+ covering index with a documented lag-spiral warning (pre-PG16, RI FULL apply is a per-row sequential scan — lag grows the table, which grows the scan, which grows lag). Sequences aren't replicated (until PG19): `lightbytes cutover` runs `setval()`.
 
+**Drain-mode parallel apply:** when slot lag exceeds threshold, a hot table's deduped, PK-sorted staged rows shard across N connections by PK-hash range — safe precisely because per-PK dedup already collapsed the window to one row per key, making rows order-independent within the batch; per-shard watermarks track progress, and the pipeline reverts to single-writer commit-order mode as lag clears. (During drain the destination is inconsistent-by-construction anyway; the cross-table consistency argument binds only at the tail.) Steady-state PK-hash parallel apply stays deferred.
+
+**Wire-format heuristic per relation:** binary passthrough is not always the cheapest wire — a binary int8 costs 12 bytes vs 1–2 text chars, a 6–12× inflation on narrow integer tables, paid on both hops, with no libpq wire compression available. The per-relation conversion plan picks text COPY for int/bool-dominant schemas (text decoders are kept permanently working anyway) and binary for timestamp/numeric/float/bytea-heavy ones; WAN deployments get a documented zstd-tunnel recipe and link-utilization metrics so operators can see when the wire is the ceiling.
+
 ## 10. Snowflake sink
 
 Pure REST — zero vendor libraries, no JVM: locally-signed RS256 JWT (OpenSSL) + HTTPS gives all three surfaces: SQL API v2 (COPY INTO, MERGE, DDL), S3/GCS multipart upload to a customer **external stage** (SQL API cannot PUT to internal stages — hard REST limitation), and the Snowpipe Streaming high-performance REST API (GA Sep 2025; the classic Java-only SDK is deprecated — never build on it). `libsnowflakeclient` is an optional vendored fallback for bucket-less users, off by default.
 
-Both serverless paths now cost the same **0.0037 credits/GB (~$9–11/TB)**, so mode choice is purely latency vs simplicity:
+**Billing reality (audit-corrected — the v0 draft contained two economics errors):** (1) `COPY INTO` via SQL API executes on a customer **warehouse** — 60 s minimum billing per resume; a continuously-loading XS ≈ $60–70/day. The serverless 0.0037 credits/GB (~$9–11/TB) file path is classic **Snowpipe `insertFiles` REST**. (2) Text formats are billed on **uncompressed** bytes, binary formats at observed size — and CSV first *inflates* binary data ~1.5–2× into ASCII, so CSV carries a 4–8× serverless-ingest-billing penalty vs Parquet (~$90–110 vs ~$15–25 per 10 TB/month, forever). Format and load path are therefore chosen per phase:
 
-- **File mode (default):** SIMD-escaped CSV + zstd (CSV.gz/zst is still Snowflake's fastest-ingesting format; re-benchmark vs Parquet once the vectorized scanner matures), 100–250 MB files for snapshot, ~32 MB for CDC batches, deterministic names (§8), `COPY INTO` an append-only journal `<table>__lb_journal` with `MATCH_BY_COLUMN_NAME` and **`ON_ERROR=ABORT_STATEMENT`** (silent row loss is corruption; `CONTINUE` is opt-in and its `rows_error_count` is a first-class alert). Snowflake outages spool to disk, costing disk instead of RAM.
+- **CDC file mode (default): Parquet + zstd → serverless Snowpipe `insertFiles`.** Columnar batches encode natively to Parquet (highway bit-pack/dictionary kernels; no Arrow, no JVM) — binary-billed, never re-parsed from text, and the one sink format where our columnar layout is native. ~32 MB files at the tail, grown toward 100–250 MB under drain by the controller. Deterministic names (§8) still guard replays: Snowpipe dedupes file names for 14 days, and the `(_lb_lsn, _lb_txn_seq, _lb_batch_id)` MERGE guard covers anything older. Lands in the append-only journal `<table>__lb_journal`; **no warehouse in the CDC load path at all**. Parquet's type mapping is gated on the same differential round-trip suite as binary COPY; SIMD-escaped CSV stays as the permanently-working fallback.
+- **Snapshot bulk mode: CSV.gz/zst → `COPY INTO` on a user-sized warehouse.** For the one-off bulk load the warehouse is running anyway and CSV is Snowflake's fastest-ingesting COPY format (15–28 TB/hr class) — wall-clock beats per-GB billing here. `MATCH_BY_COLUMN_NAME`, **`ON_ERROR=ABORT_STATEMENT`** (silent row loss is corruption; `CONTINUE` is opt-in and its `rows_error_count` is a first-class alert).
 - **Streaming mode (opt-in):** NDJSON ≤ 4 MB per appendRows, zstd Content-Encoding (saves bandwidth, not credits — billing is on uncompressed bytes), offset token = LSN/seq. Per-channel soft limits (1 MB/s observed, 10 RPS) are respected by PK-hash channel sharding past the limit (2 000 channels/pipe available). 5–10 s ingest-to-query latency.
-- **`auto` mode (v1.0):** bulk catch-up via files → switch to streaming for the tail.
+- **`auto` mode (ships together with streaming, v0.5):** bulk catch-up via files → streaming for the tail; files are also the automatic fallback whenever backlog exceeds what per-channel limits can drain.
 
-**Normalize:** scheduled MERGE from journal into final tables — default every 5 min, and this cadence is *the* user cost/freshness knob (in-warehouse MERGE frequency is the dominant Snowflake cost trap; unclustered large targets near-fully scan per merge). Dedup with `QUALIFY ROW_NUMBER() OVER (PARTITION BY pk ORDER BY _lb_lsn DESC, _lb_txn_seq DESC) = 1` (order-insensitive), CASE-on-unchanged-mask for TOAST, soft/hard delete per config, journal pruned after merge, clustering keys auto-recommended on merge PKs. Append-only/soft-delete mode is the cheapest option for users who just want the journal.
+Snowflake outages spool to disk, costing disk instead of RAM.
+
+**Normalize:** scheduled MERGE from journal into final tables — default every 5 min, and this cadence is *the* user cost/freshness knob (in-warehouse MERGE frequency is the dominant Snowflake cost trap; unclustered large targets near-fully scan per merge). Dedup with `QUALIFY ROW_NUMBER() OVER (PARTITION BY pk ORDER BY _lb_lsn DESC, _lb_txn_seq DESC) = 1` (order-insensitive), CASE-on-unchanged-mask for TOAST, soft/hard delete per config, journal pruned after merge. Clustering keys on merge PKs are a size-thresholded opt-out (`cluster_targets_over`, default 100 GB; `doctor` explains the reclustering cost trade-off) — "recommended" clustering that the user must notice is a full-scan tax paid indefinitely. The schedule is **backlog-aware** (`normalize_during_backlog = defer`, default): during drain, merging rows that are superseded minutes later burns 10–24× the compute of one end-of-catch-up MERGE and buys zero freshness, so normalize waits until the journal is near-tail, runs once, then resumes the interval. Append-only/soft-delete mode is the cheapest option for users who just want the journal. Dynamic Tables (Snowflake-managed incremental refresh) are the candidate alternative normalize executor for a later version — same journal, different executor.
 
 Typing happens in-flight in the engine — final typed tables land directly. No dbt second pass, no `_airbyte_raw` JSON blobs re-cast in the warehouse.
 
@@ -228,6 +256,9 @@ A paused table pins WAL — the alert says so explicitly: schema drift is a *sou
 lightbytes check      # 30+ preflights: wal_level, privileges, replica identities (missing RI
                       # breaks the SOURCE), publication coverage, max_slot_wal_keep_size advice,
                       # sink connectivity, JWT validity, type-map dry run
+lightbytes setup-source  # create/reconcile the publication incl. column lists & row
+                      # filters (PG15+) from [tables] config — source-side pruning is
+                      # a mechanism, not documentation advice
 lightbytes snapshot   # parallel initial load, --resume at partition level
 lightbytes run        # CDC (auto-runs snapshot first if needed)
 lightbytes status     # lag, watermarks, slot health, per-table throughput
@@ -257,8 +288,13 @@ merge_interval = "5m"         # cost/freshness knob
 include = ["public.*"]
 exclude = ["public.audit_log"]
 
+# projection pushdown: don't ship bytes through the walsender — the one
+# resource that cannot scale — or onto the Snowflake ingest bill
+[tables.columns]
+"public.users" = { exclude = ["password_hash", "raw_payload"] }
+
 [limits]
-memory = "auto"               # 70% cgroup | min(1GiB, 25% RAM)
+memory = "auto"               # 70% cgroup | min(4GiB, 25% RAM); drain may borrow to a ceiling
 ```
 
 ## 13. Technology stack
@@ -271,7 +307,8 @@ memory = "auto"               # 70% cgroup | min(1GiB, 25% RAM)
 | Float/int parse | fast_float + SWAR int parser | ~1 GB/s floats (Eisel–Lemire); multiple GB/s ints |
 | JSON (jsonb cells, config) | simdjson / toml++ | JSON is a payload type, never the transport |
 | Hash / checksum | xxHash (XXH3), hardware CRC32C | 30 GB/s bulk hash; PG WAL is CRC-32C (Castagnoli — the zlib polynomial is wrong *and* slow) |
-| Compression | zstd (level 1–3), libdeflate | zstd-1 ≈ 0.5–0.8 GB/s/core — the pipeline's CPU bottleneck, hence encoder pools |
+| Compression | zstd (level 1–3), libdeflate, lz4 (spill) | zstd-1 ≈ 0.5–0.8 GB/s/core — the pipeline's CPU bottleneck, hence encoder pools |
+| Parquet encode | minimal in-house writer + highway bit-pack/dictionary kernels | CDC journal files: binary-billed (4–8× cheaper serverless ingest), never re-parsed from text; no Arrow/JVM dependency |
 | Postgres | libpq (CopyBoth, pipeline mode) | auth/TLS/SCRAM for free; parse in place |
 | Snowflake | libcurl + OpenSSL (JWT RS256) | pure REST, no JVM |
 | Hash tables | SIMD-probing Swiss table (absl or equivalent) | dictionary encoding & dedup are hash-bound, not hash-function-bound |
@@ -299,14 +336,14 @@ Sequencing principle: **Postgres-sink-first, correctness gates as exit criteria,
 | Milestone | Content | Exit criteria |
 |---|---|---|
 | **M0** (wk 0–2) | Repo, static builds, vendored deps, config, error taxonomy, metrics skeleton, sanitizer CI, pgoutput fuzz scaffold, live-PG differential rig (PG13–17) | `lightbytes check` runs core preflights against live PG |
-| **v0.1** (wk 2–8) | Pg→Pg CDC core: receiver + feedback, pgoutput parser (text, non-streamed), ColumnBatch + pivot, UNLOGGED staging + MERGE + watermark, per-PK dedup, trickle mode | **kill -9 chaos suite at every pipeline stage: zero loss, zero dupes across 10 k restarts**; TOAST-unchanged never overwrites |
-| **v0.2** (wk 8–14) | Parallel CTID snapshot + resume; `binary=true` + COPY BINARY (gated on per-type differential round-trip suite); streamed transactions + spill; group commit; pipeline mode | 1 TB Pg→Pg ≥ 123 MB/s; partition-level resume after kill; ≥ 200 k rows/s MERGE apply on 8 vCPU; < 2 GB RSS |
-| **v0.3** (wk 14–20) | Snowflake file mode: JWT + SQL API + SigV4 multipart, SIMD CSV+zstd, deterministic names, journal + QUALIFY-MERGE, disk spool | crash-replay yields zero journal dupes; 1.5 TB snapshot reproduction; dual-sink min-watermark verified |
-| **v0.4** (wk 20–26) | Schema evolution barrier, pause policies, shadow-swap resync, full `check`/`status`/`doctor`, heartbeat, slot-invalidation state machine, alerts | DDL storm soak test, zero silent corruption; lost slot recovers hands-free |
-| **v0.5** (wk 26–32) | Snowpipe Streaming + channel sharding, `mode=auto`, opt-in per-table parallel apply, encoder pool scaling, io_uring backend, optional Parquet | sub-minute lag at 5 k TPS; channel crash-recovery via offset fetch |
-| **v1.0** (wk 32–40) | Managed-PG matrix (RDS/Aurora/CloudSQL/Azure), PG17 failover slots, no-PK modes, NUMA opt-in, CI-gated published benchmarks | benchmarks published as reproductions: per-core MB/s + RAM footprint vs Airbyte/Debezium/PeerDB setups |
+| **v0.1** (wk 2–8) | Pg→Pg CDC core: receiver + feedback, pgoutput parser (text, non-streamed), ColumnBatch + pivot, UNLOGGED staging + MERGE + watermark, per-PK dedup **+ PK-sorted apply**, trickle mode | **kill -9 chaos suite at every pipeline stage: zero loss, zero dupes across 10 k restarts**; TOAST-unchanged never overwrites |
+| **v0.2** (wk 8–15) | Parallel CTID snapshot (8-worker adaptive ramp, automated index drop/rebuild, **CDC journaling concurrent with snapshot**) + resume; `binary=true` + COPY BINARY (gated on per-type differential round-trip suite); streamed transactions + spill thread; group commit; pipeline mode; **drain controller v1** (seal/group-commit scaling, decode auto-split, sealed-batch spool for all sinks) | 1 TB Pg→Pg ≥ 123 MB/s; partition-level resume after kill; ≥ 200 k rows/s MERGE apply on 8 vCPU; < 2 GB RSS; **drain benchmark: 1 h simulated backlog drains ≥ 3× faster than static tail sizing** |
+| **v0.3** (wk 15–21) | Snowflake: JWT + SigV4 multipart, **Parquet+zstd CDC files → serverless Snowpipe `insertFiles`**, CSV.gz snapshot → warehouse COPY INTO, deterministic names, journal + **backlog-aware** QUALIFY-MERGE, encoder-pool scaling, adaptive file sizing, disk spool | crash-replay yields zero journal dupes; 1.5 TB snapshot reproduction; dual-sink min-watermark verified; **published ingest bill per TB (Parquet vs CSV)** |
+| **v0.4** (wk 21–27) | Schema evolution barrier, pause policies, shadow-swap resync, `setup-source` publication reconciliation (column lists/row filters), full `check`/`status`/`doctor`, heartbeat, slot-invalidation state machine, alerts | DDL storm soak test, zero silent corruption; lost slot recovers hands-free |
+| **v0.5** (wk 27–33) | Snowpipe Streaming + channel sharding **shipping together with `mode=auto`** (file fallback under backlog), drain-mode PK-hash parallel apply, io_uring backend | sub-minute lag at 5 k TPS; channel crash-recovery via offset fetch |
+| **v1.0** (wk 33–41) | Managed-PG matrix (RDS/Aurora/CloudSQL/Azure), PG17 failover slots, no-PK modes, NUMA opt-in, CI-gated published benchmarks | benchmarks published as reproductions: per-core MB/s + RAM footprint vs Airbyte/Debezium/PeerDB setups |
 
-Deliberately deferred past v1: hand-rolled wire protocol, PK-hash sub-partitioned parallel apply, bounded last-image TOAST cache, two-phase decoding, per-sink independent slots, Parquet-by-default.
+Deliberately deferred past v1: hand-rolled wire protocol (one memcpy vs the walsender ceiling — confirmed correct by the audit), steady-state PK-hash parallel apply (the drain-mode variant ships in v0.5), bounded last-image TOAST cache, two-phase decoding, per-sink independent slots, dictionary vectors in ColumnBatch, Dynamic-Tables normalize executor, and **row-native sealed batches with lazy per-column pivot** for the Pg→Pg passthrough path — every v1 sink format is row-major (COPY tuples, CSV lines, NDJSON), so the eager pivot round-trips two full memory passes; columnar still earns bitmaps/dedup/SIMD-escaping/Parquet, but revisit when profiling shows the passes matter.
 
 ## 15. Top risks (owned, not resolved)
 
@@ -315,6 +352,7 @@ Deliberately deferred past v1: hand-rolled wire protocol, PK-hash sub-partitione
 3. **Schema-drift pause pins WAL** — a paused table is a source-side availability risk; alerts say so and `resync --table` bounds the blast radius.
 4. **Snowpipe Streaming high-performance API youth** (GA Sep 2025) — file mode is the default precisely so streaming can mature as opt-in.
 5. **Scope vs small team** — mitigated by Postgres-sink-first sequencing; Snowflake ships one milestone later on the same batch/watermark machinery.
+6. **The drain controller is new complexity** — adaptive feedback loops can oscillate or mask sizing bugs. Mitigations: few inputs (slot lag, ring occupancy, commit latency), monotonic knob maps with hysteresis, every active knob value exported as a metric, and a `--static-sizing` escape hatch that pins tail values.
 
 ## 16. Key references
 

@@ -14,8 +14,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install libpq (macOS)
+        if: runner.os == 'macOS'
+        run: brew install libpq
+      - name: Install libpq (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+        run: >
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          ${{ runner.os == 'macOS' && '-DPostgreSQL_ROOT=$(brew --prefix libpq)' || '' }}
       - name: Build
         run: cmake --build build -j
       - name: Test
@@ -23,7 +31,25 @@ jobs:
       - name: Smoke-test CLI
         run: |
           ./build/lightbytes version
-          ./build/lightbytes check --config config/lightbytes.example.toml
+          ./build/lightbytes check --offline --config config/lightbytes.example.toml
+
+  live-check:
+    # M0 exit criterion: `lightbytes check` against live Postgres, PG13-17.
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [13, 14, 15, 16, 17]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libpq
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev
+      - name: Configure & build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+      - name: Run live rig (postgres:${{ matrix.pg }})
+        run: PG_VERSION=${{ matrix.pg }} tests/integration/run_check_rig.sh ./build/lightbytes
 
   sanitize:
     strategy:
@@ -33,6 +59,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install libpq
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - name: Configure (${{ matrix.sanitizer }})
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=Debug
@@ -47,6 +75,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install libpq
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - name: Configure
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=Debug
@@ -56,3 +86,27 @@ jobs:
         run: cmake --build build -j --target fuzz_pgoutput
       - name: Fuzz smoke run
         run: ./build/fuzz_pgoutput -runs=50000 -max_len=4096
+
+  static-musl:
+    # Best-effort until the vendored-deps work lands: static linking against
+    # alpine's libpq is the intended release shape (DESIGN.md §13) but is not
+    # yet a gate. Remove continue-on-error once vendoring is done.
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    container: alpine:3.20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: >
+          apk add --no-cache build-base cmake git linux-headers
+          libpq-dev postgresql16-dev openssl-dev openssl-libs-static zlib-static
+      - name: Configure & build static
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DLB_STATIC=ON
+          cmake --build build -j
+      - name: Verify static + smoke test
+        run: |
+          file build/lightbytes || true
+          (ldd build/lightbytes && exit 1) || echo "statically linked"
+          ./build/lightbytes version
+          ./build/lightbytes check --offline --config config/lightbytes.example.toml

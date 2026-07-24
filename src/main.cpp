@@ -2,6 +2,7 @@
 #include <cstring>
 #include <string>
 
+#include "lb/check.hpp"
 #include "lb/config.hpp"
 #include "lb/error.hpp"
 #include "lb/version.hpp"
@@ -28,59 +29,44 @@ void print_usage() {
 struct Args {
   std::string command;
   std::string config_path = "lightbytes.toml";
+  bool offline = false;
 };
 
 Args parse_args(int argc, char** argv) {
   Args args;
   if (argc >= 2) args.command = argv[1];
-  for (int i = 2; i < argc - 1; ++i) {
-    if (std::strcmp(argv[i], "--config") == 0) args.config_path = argv[i + 1];
+  for (int i = 2; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) args.config_path = argv[i + 1];
+    if (std::strcmp(argv[i], "--offline") == 0) args.offline = true;
   }
   return args;
 }
 
-void report(const char* status, const char* name, const std::string& detail = {}) {
-  std::printf("  [%s] %-38s %s\n", status, name, detail.c_str());
-}
-
-// M0 scope: config-level preflights only. Live-Postgres checks (wal_level,
-// privileges, replica identities, publication coverage) land with libpq and
-// close out the M0 exit criterion.
 int cmd_check(const Args& args) {
   std::printf("lightbytes check — config: %s\n\n", args.config_path.c_str());
 
   auto cfg = lb::Config::load(args.config_path);
   if (!cfg) {
-    report("FAIL", "config parses", cfg.error().message);
+    std::printf("  [FAIL] %-42s %s\n", "config parses", cfg.error().message.c_str());
     return lb::exit_code(cfg.error().cls);
   }
-  report("PASS", "config parses");
+  std::printf("  [PASS] %-42s\n", "config parses");
 
-  if (auto ok = cfg->validate(); !ok) {
-    report("FAIL", "config is semantically valid", ok.error().message);
-    return lb::exit_code(ok.error().cls);
+  const auto results = lb::run_preflights(*cfg, args.offline);
+  int pass = 0, warn = 0, fail = 0, skip = 0;
+  for (const auto& r : results) {
+    std::printf("  [%s] %-42s %s\n", std::string(lb::to_string(r.status)).c_str(),
+                r.name.c_str(), r.detail.c_str());
+    switch (r.status) {
+      case lb::CheckStatus::pass: ++pass; break;
+      case lb::CheckStatus::warn: ++warn; break;
+      case lb::CheckStatus::fail: ++fail; break;
+      case lb::CheckStatus::skip: ++skip; break;
+    }
   }
-  report("PASS", "config is semantically valid");
-  report("PASS", "slot name is valid", cfg->source.slot);
-
-  const auto mem = lb::parse_memory_limit(cfg->limits.memory);
-  report("PASS", "memory limit parses",
-         mem->has_value() ? std::to_string(**mem) + " bytes" : "auto");
-
-  const char* live_checks[] = {
-      "source reachable, wal_level=logical",
-      "replication privilege present",
-      "publication exists and covers [tables]",
-      "replica identities valid for published tables",
-      "max_slot_wal_keep_size advice",
-      "sink connectivity",
-  };
-  for (const char* name : live_checks) {
-    report("SKIP", name, "requires live source/sink — lands later in M0");
-  }
-
-  std::puts("\nresult: config checks passed; live checks pending");
-  return lb::exit_code(lb::ErrorClass::ok);
+  std::printf("\nresult: %d passed, %d warning(s), %d failed, %d skipped\n", pass + 1, warn,
+              fail, skip);
+  return lb::exit_code_for(results);
 }
 
 }  // namespace

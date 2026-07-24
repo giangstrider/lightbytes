@@ -2,7 +2,7 @@
 
 **A single-binary, C++ data-movement engine.** Postgres WAL CDC + parallel snapshot → Postgres and Snowflake — built to be to data movement what DuckDB is to analytics: one small static binary, TB-scale replication on a single machine, larger-than-memory by design, true streaming semantics.
 
-> **Status: M0 (harness).** Design is complete — see [DESIGN.md](DESIGN.md). The engine is being built milestone by milestone; nothing replicates yet.
+> **Status: M0 (harness) complete.** Design is done — see [DESIGN.md](DESIGN.md). `lightbytes check` runs live preflights against Postgres 13–17 (wal_level, replication privilege, publication coverage, replica identities, slot capacity, WAL-retention advice, sink connectivity). Replication itself lands in v0.1.
 
 ## Why
 
@@ -10,14 +10,22 @@ Existing EL tools pay for their architecture: Airbyte (containers per connector,
 
 ## Build
 
+Requires CMake ≥ 3.25, a C++23 compiler, and libpq (`apt install libpq-dev` / `brew install libpq`).
+
 ```sh
-cmake -B build
+cmake -B build   # macOS with brew: add -DPostgreSQL_ROOT=$(brew --prefix libpq)
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-./build/lightbytes check --config config/lightbytes.example.toml
+./build/lightbytes check --offline --config config/lightbytes.example.toml
 ```
 
-Options: `-DLB_SANITIZE=address|thread`, `-DLB_FUZZ=ON` (clang/libFuzzer).
+Options: `-DLB_SANITIZE=address|thread`, `-DLB_FUZZ=ON` (clang/libFuzzer), `-DLB_STATIC=ON` (musl).
+
+Live-Postgres integration rig (Docker required):
+
+```sh
+PG_VERSION=17 tests/integration/run_check_rig.sh ./build/lightbytes
+```
 
 ## Documents
 

@@ -25,6 +25,11 @@ elseif(LB_SANITIZE STREQUAL "thread")
   add_link_options(-fsanitize=thread)
 endif()
 
+option(LB_STATIC "Fully static link (musl targets)" OFF)
+if(LB_STATIC)
+  add_link_options(-static)
+endif()
+
 include(FetchContent)
 FetchContent_Declare(
   tomlplusplus
@@ -33,13 +38,17 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(tomlplusplus)
 
+find_package(PostgreSQL REQUIRED)
+
 add_library(lb_core
+  src/lb/check.cpp
   src/lb/config.cpp
   src/lb/metrics.cpp
+  src/lb/pg/conn.cpp
   src/lb/pgoutput/frame.cpp
 )
 target_include_directories(lb_core PUBLIC src)
-target_link_libraries(lb_core PUBLIC tomlplusplus::tomlplusplus)
+target_link_libraries(lb_core PUBLIC tomlplusplus::tomlplusplus PostgreSQL::PostgreSQL)
 
 add_executable(lightbytes src/main.cpp)
 target_link_libraries(lightbytes PRIVATE lb_core)
@@ -48,6 +57,7 @@ if(LB_BUILD_TESTS)
   enable_testing()
   add_executable(lightbytes_tests
     tests/test_main.cpp
+    tests/test_check.cpp
     tests/test_lsn.cpp
     tests/test_error.cpp
     tests/test_metrics.cpp

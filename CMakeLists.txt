@@ -46,6 +46,7 @@ add_library(lb_core
   src/lb/metrics.cpp
   src/lb/pg/conn.cpp
   src/lb/pgoutput/frame.cpp
+  src/lb/pgoutput/parser.cpp
 )
 target_include_directories(lb_core PUBLIC src)
 target_link_libraries(lb_core PUBLIC tomlplusplus::tomlplusplus PostgreSQL::PostgreSQL)
@@ -63,6 +64,7 @@ if(LB_BUILD_TESTS)
     tests/test_metrics.cpp
     tests/test_config.cpp
     tests/test_pgoutput_frame.cpp
+    tests/test_pgoutput_parser.cpp
   )
   target_link_libraries(lightbytes_tests PRIVATE lb_core)
   add_test(NAME unit COMMAND lightbytes_tests)

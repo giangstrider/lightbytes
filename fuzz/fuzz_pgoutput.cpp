@@ -8,16 +8,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <variant>
 
-#include "lb/pgoutput/frame.hpp"
+#include "lb/pgoutput/parser.hpp"
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
   const std::span<const std::byte> frame{reinterpret_cast<const std::byte*>(data), size};
-  const auto result = lb::pgoutput::classify(frame);
-  if (result.has_value()) {
-    // Touch the classified fields so the optimizer cannot elide the parse.
-    volatile auto type = result->type;
-    (void)type;
+  const auto msg = lb::pgoutput::parse(frame);
+  if (msg.has_value()) {
+    // Touch the parsed value so the optimizer cannot elide the parse.
+    volatile auto index = msg->index();
+    (void)index;
   }
   return 0;
 }

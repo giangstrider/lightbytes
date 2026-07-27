@@ -75,7 +75,9 @@ for r in check cdc snapshot ddl heartbeat resync invalidation; do tests/integrat
 PG_VERSION=13 tests/integration/run_cdc_rig.sh ./build/lightbytes   # oldest supported
 ```
 
-CI runs everything across PG 13/14/15/16/17 plus ASan/TSan and a fuzz smoke run.
+CI runs everything across PG 13/14/15/16/17, plus ASan/TSan, a libFuzzer run on
+the pgoutput parser, and a fully static musl build that the rigs are then run
+against. Nothing is parked.
 
 ### How to test here
 
@@ -149,6 +151,14 @@ that the kill actually interrupted something.
   `in_transaction()` is false. Anything that reports a flush position (idle
   advance, watermark persistence) must check `Pivot::buffered_rows()` too, or the
   slot can advance past rows that exist only in memory.
+- **libstdc++ gates `<expected>` on `__cpp_concepts >= 202002L`, not on
+  `__cplusplus`.** clang-18 reports `__cpp_concepts` as 201907L with
+  `__cplusplus` already at 202302L, so every header in the project fails to
+  compile under it; clang-19 reports 202002L. This cost two wrong fixes aimed at
+  `--gcc-install-dir`, because a plausible cause was written down without being
+  printed. When a toolchain "cannot see" a library feature, dump the macros
+  (`clang++ -std=c++23 -dM -E -x c++ /dev/null`) before theorising. libc++ is not
+  an escape either: libFuzzer's prebuilt runtime is linked against libstdc++.
 - **`-static` needs `CMAKE_FIND_LIBRARY_SUFFIXES ".a"` set before any
   `find_package`.** They cache whichever file they find first, and a single `.so`
   in the link line fails the whole link with "attempted static link of dynamic

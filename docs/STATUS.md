@@ -24,6 +24,7 @@ Each of these has been run and observed passing, not merely written.
 | Parquet writer | pyarrow reads the files back — NULLs, UTF-8, zstd, and the CDC metadata columns with the unchanged-mask. |
 | JWT (RS256) | pyjwt validates the signature and reads back the exact claims. |
 | SigV4 | Matches AWS's published `get-vanilla` canonical request, string-to-sign, and signature. |
+| pgoutput parser under fuzzing | `fuzz_pgoutput` with **lb_core itself instrumented** (ASan+UBSan+coverage, not just the harness — linking an uninstrumented library would only catch inputs that segfault outright) and a dictionary of message tags, cell kinds and boundary lengths. **14.85M executions over 10 minutes** (24.7k/s) reaching 1,043 new coverage units, with no crash, leak or timeout artifact, and 95 MB peak RSS. CI runs a 120s slice of the same thing on every PR and uploads any reproducer it finds. |
 | Single fully static binary | `-DLB_STATIC=ON` in Alpine 3.20 produces a **6.0 MB** binary that `ldd` reports as not dynamic at all, against a < 50 MB target. Verified beyond `--version`: the 92 unit tests run from it, and the check, CDC (3 hard kills), heartbeat and invalidation rigs all pass **against the static binary itself** — a fully static musl binary runs on glibc hosts, so the artifact that ships is the one tested. It also passes live preflights from a `busybox` image containing no libpq, OpenSSL or curl at all. |
 | Snowflake SQL/naming | Unit-tested: journal DDL, deterministic stage file names, COPY INTO, QUALIFY-dedupe MERGE. |
 
@@ -68,23 +69,12 @@ Each of these has been run and observed passing, not merely written.
 Gaps (2) and (3) above are closed by CI. Gap 1 needs an account; gap 5 needs the
 CI matrix, which covers the three versions this machine has not run.
 
-### One CI job is parked (`workflow_dispatch` only)
+### No CI job is parked any more
 
-`static-musl` used to be here too, on a misdiagnosis — see the bug table. It now
-runs on every PR. What remains is a toolchain problem, documented in
-`.github/workflows/ci.yml` where the work would happen:
-
-- **`fuzz`** — clang-18 on the runner cannot see `std::expected`; the
-  libstdc++ it picks declares the class only under `#if __cplusplus >
-  202002L` and that guard is not satisfied. Pointing at gcc-14 with
-  `--gcc-install-dir` did not help; libc++ compiles but will not link,
-  because libFuzzer's prebuilt runtime is built against libstdc++. The target
-  builds and runs locally under Apple Clang, and the parser is covered by
-  unit tests (six malformed-frame cases) plus the rigs. A newer clang (19/20
-  from the LLVM apt repo) is the likely fix. The job retains a correct
-  diagnostic step — an earlier one only checked that `<expected>` *parses*,
-  which passes even when the class is undeclared, and that false signal cost
-  two wrong fixes.
+Both `static-musl` and `fuzz` used to sit behind `workflow_dispatch`, each with a
+written-down diagnosis, and both diagnoses were wrong in the same way: they named
+a plausible cause without testing it, and the wrong cause is why the attempted
+fixes failed. See the bug table. Every job now runs on every PR.
 
 ## Next work, in the order I'd take it
 
@@ -93,21 +83,18 @@ recovery all shipped and rig-verified. What is next:
 
 1. **A Snowflake rig**, once an account exists. Highest-value single item —
    it converts the largest block of unverified code into verified code.
-2. **Un-park the `fuzz` job** — the last parked one. A newer clang (19/20 from
-   the LLVM apt repo) is the likely fix; the runner's clang-18 cannot see
-   `std::expected`.
-3. **Recovery hardening the rigs point at.** Two things the invalidation work
+2. **Recovery hardening the rigs point at.** Two things the invalidation work
    left standing: recovery rebuilds tables one at a time (fine for the sizes it
    is reached for, slow for a large database — the snapshot's worker pool is the
    model), and a resync has no per-partition resume, so an interrupted one starts
    its copy over. Both are bounded, known, and written down rather than fixed
    speculatively.
-4. **v0.2 leftovers**: `binary=true` + COPY BINARY, gated on a per-type
+3. **v0.2 leftovers**: `binary=true` + COPY BINARY, gated on a per-type
    differential round-trip suite (numeric, timestamps, arrays, bytea). Note
    the research finding that binary is *not* faster for narrow integer rows,
    so this wants the per-relation format heuristic (DESIGN §9) alongside it,
    not a blanket switch.
-5. **Benchmarks (v1.0)**: reproduce PeerDB's published setups so the per-core
+4. **Benchmarks (v1.0)**: reproduce PeerDB's published setups so the per-core
    and per-GB claims in DESIGN §1 are backed by numbers rather than budgets.
 
 ## Bugs found so far, and by what
@@ -122,6 +109,7 @@ from writing a rig — never from unit tests, which is the argument for the rigs
 | Snapshot ledger on a separate connection from the COPY | Dual write — a kill in the gap re-copied the partition, duplicating rows | snapshot rig |
 | Snapshot target DDL omitted the primary key | Nothing structurally prevented the duplication above | snapshot rig |
 | Snapshot partitions re-planned from `pg_class` stats | Autovacuum moves those stats; resume produced different ranges than recorded, re-copying completed work | snapshot rig (after being made non-vacuous) |
+| `fuzz` was parked on a misdiagnosis too | The note said clang-18 cannot see `std::expected` because libstdc++ guards it on `#if __cplusplus > 202002L`. libstdc++ 14 guards it on **`__cpp_concepts >= 202002L`**; `__cplusplus` was already 202302L. clang-18 reports `__cpp_concepts` as 201907L, clang-19 as 202002L — so pointing `--gcc-install-dir` at a newer gcc could never have helped, because the compiler was the problem, not the library it found. clang-19 is in Ubuntu 24.04's own repositories; no external apt repo needed | printing the macros instead of reasoning about them. The job now asserts the macro and instantiates the class, so a toolchain regression fails in one line rather than several hundred template errors |
 | `static-musl` was parked on a misdiagnosis | The note said Alpine ships `libpq.so` with no `libpq.a`, so a static binary needed libpq, OpenSSL, curl and zstd **built from source** — and on that basis the headline "single static binary" claim was written off as aspirational for a whole milestone. Alpine ships `libpq.a`, and every other dependency has a static archive too (`libz.a` merely lives in `/lib`). CMake was finding the `.so` first, and one `.so` in the link line makes `-static` fail. The fix is three `set()` calls and pkg-config for the transitive closure; nothing needed vendoring | running the build and reading the actual linker error, instead of the note about it |
 | Heartbeat preflight hardcoded a function signature | `has_function_privilege(..., 'pg_logical_emit_message(boolean,text,text)', ...)` — PG17 added a fourth `flush` parameter, so that exact signature does not resolve there and the call raises. The preflight only *warns*, so it shipped quoting a raw server error as its detail instead of checking anything | running the static binary's live preflights; the check rig now fails on any preflight whose detail contains `ERROR:` |
 | `status` and `doctor` queried `invalidation_reason` on PG16 | The column is **PG17**; PG16 has `conflicting`. Asking for a column the server lacks errors rather than degrading, so **both commands failed outright on PG16** — every invocation, not an edge case. CI had run PG16 since M0 and never noticed, because no rig ran `status` or `doctor` | reading the version gate while writing recovery, then confirmed against a live PG16 — now covered by the invalidation rig on all five versions |

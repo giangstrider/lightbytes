@@ -25,6 +25,16 @@ elseif(LB_SANITIZE STREQUAL "thread")
   add_link_options(-fsanitize=thread)
 endif()
 
+if(LB_FUZZ)
+  # The parser being fuzzed lives in lb_core, so lb_core is what has to be
+  # instrumented — a fuzz target that links an uninstrumented library only finds
+  # inputs that segfault outright, not the over-reads ASan exists to catch.
+  # fuzzer-no-link adds the coverage instrumentation without libFuzzer's main,
+  # which only the fuzz executable wants.
+  add_compile_options(-fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer -g)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
 option(LB_STATIC "Fully static link (musl targets)" OFF)
 if(LB_STATIC)
   # This has to be decided before any find_package: they cache whichever library

@@ -94,53 +94,61 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
   fuzz:
-    # PARKED — runs on demand, not on every PR.
-    #
-    # clang-18 on the Ubuntu runner cannot see std::expected: the libstdc++ it
-    # selects declares the class only under `#if __cplusplus > 202002L` and
-    # that guard is not being satisfied, so every header in the project fails
-    # to compile. --gcc-install-dir pointing at gcc-14 did not fix it.
-    # Switching to libc++ compiles but then cannot link, because libFuzzer's
-    # prebuilt runtime is itself built against libstdc++.
-    #
-    # The target builds and runs fine locally (Apple Clang), and the parser it
-    # exercises is covered by unit tests — including six malformed-frame
-    # rejection cases — plus four integration rigs across five Postgres
-    # versions. So this is a CI toolchain problem, not a coverage hole, and it
-    # was not worth more PR cycles. A newer clang (19/20 from the LLVM apt
-    # repo) is the most likely fix.
-    #
-    # The step below prints a CORRECT diagnostic: an earlier version only
-    # checked that <expected> parses, which succeeds even when the class is
-    # not declared — a false pass that sent two fixes down the wrong path.
-    if: github.event_name == 'workflow_dispatch'
+    # Runs on every PR. It was parked with the diagnosis "clang-18 cannot see
+    # std::expected because libstdc++ declares it only under
+    # `#if __cplusplus > 202002L`". The guard is actually
+    # `__cpp_concepts >= 202002L`: clang-18 reports 201907L while __cplusplus is
+    # already 202302L. Chasing the wrong macro is why --gcc-install-dir did
+    # nothing, and libc++ fails for a separate reason (libFuzzer's prebuilt
+    # runtime is linked against libstdc++, so its iostreams calls go unresolved).
+    # clang-19 reports 202002L and is in Ubuntu 24.04's own repositories, so no
+    # external apt repo is needed either.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
         run: >
           sudo apt-get update &&
-          sudo apt-get install -y libpq-dev libssl-dev libcurl4-openssl-dev libzstd-dev
-          clang-18 g++-14
-      - name: Diagnose the standard library
+          sudo apt-get install -y clang-19
+          libpq-dev libssl-dev libcurl4-openssl-dev libzstd-dev
+      - name: Check the toolchain can really see std::expected
+        # A clear failure here beats several hundred template errors downstream.
+        # This instantiates the class rather than only including the header — an
+        # earlier version of this step checked that <expected> *parses*, which
+        # passes even when the class is not declared, and that false pass sent two
+        # fixes down the wrong path.
         run: |
-          GCC_DIR=$(ls -d /usr/lib/gcc/x86_64-linux-gnu/*/ | sort -V | tail -1)
-          echo "newest gcc toolchain: ${GCC_DIR}"
-          printf '#include <expected>\n#include <cstdio>\nint main(){ printf("%%ld\\n", __cplusplus); std::expected<int,int> e{1}; return *e-1; }\n' > /tmp/probe.cc
-          clang++-18 -std=c++23 --gcc-install-dir="${GCC_DIR}" /tmp/probe.cc -o /tmp/probe \
-            && /tmp/probe && echo "std::expected USABLE" \
-            || echo "std::expected NOT usable — this is the blocker"
+          clang++-19 -std=c++23 -dM -E -x c++ /dev/null | grep -E '__cpp_concepts|__cplusplus'
+          printf '#include <expected>\nint main(){ std::expected<int,int> e{1}; return *e-1; }\n' > /tmp/probe.cc
+          clang++-19 -std=c++23 /tmp/probe.cc -o /tmp/probe && /tmp/probe && echo "std::expected usable"
       - name: Configure
-        run: |
-          GCC_DIR=$(ls -d /usr/lib/gcc/x86_64-linux-gnu/*/ | sort -V | tail -1)
-          cmake -B build -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_CXX_COMPILER=clang++-18 \
-            -DCMAKE_CXX_FLAGS="--gcc-install-dir=${GCC_DIR}" \
-            -DLB_FUZZ=ON -DLB_BUILD_TESTS=OFF
+        # LB_FUZZ instruments lb_core as well, not just the fuzz executable: the
+        # parser under test lives there, and linking it uninstrumented would only
+        # catch inputs that segfault outright rather than the over-reads ASan is
+        # for.
+        run: >
+          cmake -B build -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=clang++-19
+          -DLB_FUZZ=ON -DLB_BUILD_TESTS=OFF
       - name: Build fuzz target
-        run: cmake --build build -j --target fuzz_pgoutput --verbose
-      - name: Fuzz smoke run
-        run: ./build/fuzz_pgoutput -runs=50000 -max_len=4096
+        run: cmake --build build -j --target fuzz_pgoutput
+      - name: Fuzz the pgoutput parser
+        # The dictionary matters more than the run length here: every frame is
+        # dispatched on its first byte, so without the message tags the budget
+        # goes on inputs rejected at offset 0.
+        run: >
+          ./build/fuzz_pgoutput -max_total_time=120 -max_len=8192
+          -dict=fuzz/pgoutput.dict -print_final_stats=1
+      - name: Keep the reproducer if it found something
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-findings
+          path: |
+            crash-*
+            leak-*
+            timeout-*
+          if-no-files-found: ignore
 
   static-musl:
     # The release shape (DESIGN §13): one binary with no shared-library

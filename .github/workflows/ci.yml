@@ -52,6 +52,8 @@ jobs:
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_check_rig.sh ./build/lightbytes
       - name: CDC rig — replicate + 5 hard kills (postgres:${{ matrix.pg }})
         run: PG_VERSION=${{ matrix.pg }} RESTARTS=5 tests/integration/run_cdc_rig.sh ./build/lightbytes
+      - name: Snapshot rig — parallel load, handoff, resume (postgres:${{ matrix.pg }})
+        run: PG_VERSION=${{ matrix.pg }} tests/integration/run_snapshot_rig.sh ./build/lightbytes
 
   sanitize:
     strategy:

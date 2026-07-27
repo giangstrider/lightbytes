@@ -8,6 +8,7 @@
 #include "lb/config.hpp"
 #include "lb/error.hpp"
 #include "lb/pipeline.hpp"
+#include "lb/snapshot.hpp"
 #include "lb/version.hpp"
 
 namespace {
@@ -41,6 +42,9 @@ struct Args {
   bool verbose = false;
   bool until_caught_up = false;
   std::uint64_t stop_after_rows = 0;
+  bool resume = false;
+  int workers = 0;
+  std::uint64_t rows_per_partition = 0;
 };
 
 Args parse_args(int argc, char** argv) {
@@ -51,11 +55,50 @@ Args parse_args(int argc, char** argv) {
     if (std::strcmp(argv[i], "--offline") == 0) args.offline = true;
     if (std::strcmp(argv[i], "--verbose") == 0) args.verbose = true;
     if (std::strcmp(argv[i], "--until-caught-up") == 0) args.until_caught_up = true;
+    if (std::strcmp(argv[i], "--resume") == 0) args.resume = true;
+    if (std::strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
+      args.workers = static_cast<int>(std::strtol(argv[i + 1], nullptr, 10));
+    }
+    if (std::strcmp(argv[i], "--rows-per-partition") == 0 && i + 1 < argc) {
+      args.rows_per_partition = std::strtoull(argv[i + 1], nullptr, 10);
+    }
     if (std::strcmp(argv[i], "--stop-after-rows") == 0 && i + 1 < argc) {
       args.stop_after_rows = std::strtoull(argv[i + 1], nullptr, 10);
     }
   }
   return args;
+}
+
+int cmd_snapshot(const Args& args) {
+  auto cfg = lb::Config::load(args.config_path);
+  if (!cfg) {
+    std::fprintf(stderr, "config: %s\n", cfg.error().message.c_str());
+    return lb::exit_code(cfg.error().cls);
+  }
+  if (auto ok = cfg->validate(); !ok) {
+    std::fprintf(stderr, "config: %s\n", ok.error().message.c_str());
+    return lb::exit_code(ok.error().cls);
+  }
+  std::signal(SIGINT, on_signal);
+  std::signal(SIGTERM, on_signal);
+
+  lb::SnapshotOptions opts;
+  opts.verbose = args.verbose;
+  opts.resume = args.resume;
+  if (args.workers > 0) opts.workers = args.workers;
+  if (args.rows_per_partition > 0) opts.rows_per_partition = args.rows_per_partition;
+
+  auto stats = lb::run_snapshot(*cfg, opts, g_stop);
+  if (!stats) {
+    std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(stats.error().cls)).c_str(),
+                 stats.error().message.c_str());
+    return lb::exit_code(stats.error().cls);
+  }
+  std::printf("partitions=%zu copied=%zu skipped=%zu rows=%llu consistent_point=%s\n",
+              stats->partitions_total, stats->partitions_done, stats->partitions_skipped,
+              static_cast<unsigned long long>(stats->rows_copied),
+              stats->consistent_point.to_string().c_str());
+  return 0;
 }
 
 int cmd_run(const Args& args) {
@@ -138,7 +181,10 @@ int main(int argc, char** argv) {
   if (args.command == "run") {
     return cmd_run(args);
   }
-  if (args.command == "setup-source" || args.command == "snapshot" ||
+  if (args.command == "snapshot") {
+    return cmd_snapshot(args);
+  }
+  if (args.command == "setup-source" ||
       args.command == "status" || args.command == "doctor" || args.command == "cutover") {
     std::fprintf(stderr, "lightbytes %s: not implemented yet (M0 harness)\n",
                  args.command.c_str());

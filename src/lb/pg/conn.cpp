@@ -45,7 +45,11 @@ std::expected<Conn, Error> Conn::connect(const std::string& dsn, ErrorClass erro
     if (conn != nullptr) PQfinish(conn);
     return std::unexpected(std::move(err));
   }
-  return Conn(conn, error_class);
+  Conn out(conn, error_class);
+  // Preflights and DDL use IF NOT EXISTS heavily; NOTICEs would drown the
+  // signal in logs without adding information.
+  (void)out.query("SET client_min_messages = warning");
+  return out;
 }
 
 Conn& Conn::operator=(Conn&& other) noexcept {

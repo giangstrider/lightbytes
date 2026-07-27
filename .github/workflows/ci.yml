@@ -107,12 +107,17 @@ jobs:
           echo "std::expected available:"; \
             echo '#include <expected>' | clang++-18 -std=c++23 \
             --gcc-install-dir="${GCC_DIR}" -x c++ -fsyntax-only - && echo yes
+          # Belt and braces: the -D form alone did not reach the compile line,
+          # so export CXXFLAGS as well.
+          export CXXFLAGS="--gcc-install-dir=${GCC_DIR}"
           cmake -B build -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_CXX_COMPILER=clang++-18 \
             -DCMAKE_CXX_FLAGS="--gcc-install-dir=${GCC_DIR}" \
             -DLB_FUZZ=ON -DLB_BUILD_TESTS=OFF
       - name: Build fuzz target
-        run: cmake --build build -j --target fuzz_pgoutput
+        # VERBOSE so a failure shows the actual compile line rather than
+        # needing another round trip to diagnose.
+        run: cmake --build build -j --target fuzz_pgoutput --verbose
       - name: Fuzz smoke run
         run: ./build/fuzz_pgoutput -runs=50000 -max_len=4096
 

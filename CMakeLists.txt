@@ -44,7 +44,10 @@ add_library(lb_core
   src/lb/check.cpp
   src/lb/config.cpp
   src/lb/metrics.cpp
+  src/lb/batch.cpp
   src/lb/pg/conn.cpp
+  src/lb/pivot.cpp
+  src/lb/relation.cpp
   src/lb/pgoutput/frame.cpp
   src/lb/pgoutput/parser.cpp
 )
@@ -65,6 +68,7 @@ if(LB_BUILD_TESTS)
     tests/test_config.cpp
     tests/test_pgoutput_frame.cpp
     tests/test_pgoutput_parser.cpp
+    tests/test_pivot.cpp
   )
   target_link_libraries(lightbytes_tests PRIVATE lb_core)
   add_test(NAME unit COMMAND lightbytes_tests)

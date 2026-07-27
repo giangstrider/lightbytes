@@ -14,12 +14,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install libpq (macOS)
+      - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install libpq
-      - name: Install libpq (Linux)
+        run: brew install libpq zstd curl
+      - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libpq-dev
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev libssl-dev libcurl4-openssl-dev libzstd-dev
       - name: Configure
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -42,8 +42,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install libpq
-        run: sudo apt-get update && sudo apt-get install -y libpq-dev
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev libssl-dev libcurl4-openssl-dev libzstd-dev
       - name: Configure & build
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -65,8 +65,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install libpq
-        run: sudo apt-get update && sudo apt-get install -y libpq-dev
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev libssl-dev libcurl4-openssl-dev libzstd-dev
       - name: Configure (${{ matrix.sanitizer }})
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=Debug
@@ -81,8 +81,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install libpq
-        run: sudo apt-get update && sudo apt-get install -y libpq-dev
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev libssl-dev libcurl4-openssl-dev libzstd-dev
       - name: Configure
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=Debug
@@ -106,6 +106,7 @@ jobs:
         run: >
           apk add --no-cache build-base cmake git linux-headers
           libpq-dev postgresql16-dev openssl-dev openssl-libs-static zlib-static
+          curl-dev zstd-dev zstd-static
       - name: Configure & build static
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DLB_STATIC=ON

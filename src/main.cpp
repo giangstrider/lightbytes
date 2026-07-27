@@ -1,0 +1,366 @@
+#include <atomic>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <expected>
+#include <string>
+
+#include "lb/check.hpp"
+#include "lb/config.hpp"
+#include "lb/error.hpp"
+#include "lb/pipeline.hpp"
+#include "lb/resync.hpp"
+#include "lb/snapshot.hpp"
+#include "lb/setup_source.hpp"
+#include "lb/status.hpp"
+#include "lb/version.hpp"
+
+namespace {
+std::atomic<bool> g_stop{false};
+void on_signal(int) { g_stop.store(true, std::memory_order_relaxed); }
+}  // namespace
+
+namespace {
+
+void print_usage() {
+  std::puts(
+      "lightbytes — single-binary Postgres CDC replication (Postgres/Snowflake sinks)\n"
+      "\n"
+      "usage: lightbytes <command> [--config <path>]\n"
+      "\n"
+      "commands:\n"
+      "  check         run preflight checks against the configured source and sinks\n"
+      "  setup-source  create/reconcile publication (column lists, row filters)\n"
+      "  snapshot      run the parallel initial snapshot (--resume supported)\n"
+      "  run           start CDC replication (runs snapshot first if needed)\n"
+      "  resync        rebuild one table and swap it in (--table schema.name)\n"
+      "  status        show lag, watermarks, slot health\n"
+      "  doctor        explain current alerts with remediation\n"
+      "  cutover       final consistency steps (sequence setval, checks)\n"
+      "  version       print version\n");
+}
+
+struct Args {
+  std::string command;
+  std::string config_path = "lightbytes.toml";
+  bool offline = false;
+  bool verbose = false;
+  bool until_caught_up = false;
+  bool static_sizing = false;
+  std::uint16_t admin_port = 7644;
+  bool dry_run = false;
+  std::uint64_t stop_after_rows = 0;
+  bool resume = false;
+  int workers = 0;
+  std::uint64_t rows_per_partition = 0;
+  std::string table;
+  bool drop_replaced = false;
+  int max_rounds = 0;
+};
+
+Args parse_args(int argc, char** argv) {
+  Args args;
+  if (argc >= 2) args.command = argv[1];
+  for (int i = 2; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) args.config_path = argv[i + 1];
+    if (std::strcmp(argv[i], "--offline") == 0) args.offline = true;
+    if (std::strcmp(argv[i], "--verbose") == 0) args.verbose = true;
+    if (std::strcmp(argv[i], "--until-caught-up") == 0) args.until_caught_up = true;
+    if (std::strcmp(argv[i], "--static-sizing") == 0) args.static_sizing = true;
+    if (std::strcmp(argv[i], "--admin-port") == 0 && i + 1 < argc) {
+      args.admin_port = static_cast<std::uint16_t>(std::strtoul(argv[i + 1], nullptr, 10));
+    }
+    if (std::strcmp(argv[i], "--resume") == 0) args.resume = true;
+    if (std::strcmp(argv[i], "--dry-run") == 0) args.dry_run = true;
+    if (std::strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
+      args.workers = static_cast<int>(std::strtol(argv[i + 1], nullptr, 10));
+    }
+    if (std::strcmp(argv[i], "--rows-per-partition") == 0 && i + 1 < argc) {
+      args.rows_per_partition = std::strtoull(argv[i + 1], nullptr, 10);
+    }
+    if (std::strcmp(argv[i], "--stop-after-rows") == 0 && i + 1 < argc) {
+      args.stop_after_rows = std::strtoull(argv[i + 1], nullptr, 10);
+    }
+    if (std::strcmp(argv[i], "--table") == 0 && i + 1 < argc) args.table = argv[i + 1];
+    if (std::strcmp(argv[i], "--drop-replaced") == 0) args.drop_replaced = true;
+    if (std::strcmp(argv[i], "--max-rounds") == 0 && i + 1 < argc) {
+      args.max_rounds = static_cast<int>(std::strtol(argv[i + 1], nullptr, 10));
+    }
+  }
+  return args;
+}
+
+int cmd_snapshot(const Args& args) {
+  auto cfg = lb::Config::load(args.config_path);
+  if (!cfg) {
+    std::fprintf(stderr, "config: %s\n", cfg.error().message.c_str());
+    return lb::exit_code(cfg.error().cls);
+  }
+  if (auto ok = cfg->validate(); !ok) {
+    std::fprintf(stderr, "config: %s\n", ok.error().message.c_str());
+    return lb::exit_code(ok.error().cls);
+  }
+  std::signal(SIGINT, on_signal);
+  std::signal(SIGTERM, on_signal);
+
+  lb::SnapshotOptions opts;
+  opts.verbose = args.verbose;
+  opts.resume = args.resume;
+  if (args.workers > 0) opts.workers = args.workers;
+  if (args.rows_per_partition > 0) opts.rows_per_partition = args.rows_per_partition;
+
+  auto stats = lb::run_snapshot(*cfg, opts, g_stop);
+  if (!stats) {
+    std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(stats.error().cls)).c_str(),
+                 stats.error().message.c_str());
+    return lb::exit_code(stats.error().cls);
+  }
+  std::printf("partitions=%zu copied=%zu skipped=%zu rows=%llu consistent_point=%s\n",
+              stats->partitions_total, stats->partitions_done, stats->partitions_skipped,
+              static_cast<unsigned long long>(stats->rows_copied),
+              stats->consistent_point.to_string().c_str());
+  return 0;
+}
+
+int cmd_run(const Args& args) {
+  auto cfg = lb::Config::load(args.config_path);
+  if (!cfg) {
+    std::fprintf(stderr, "config: %s\n", cfg.error().message.c_str());
+    return lb::exit_code(cfg.error().cls);
+  }
+  if (auto ok = cfg->validate(); !ok) {
+    std::fprintf(stderr, "config: %s\n", ok.error().message.c_str());
+    return lb::exit_code(ok.error().cls);
+  }
+
+  std::signal(SIGINT, on_signal);
+  std::signal(SIGTERM, on_signal);
+
+  lb::PipelineOptions opts;
+  opts.verbose = args.verbose;
+  opts.stop_when_caught_up = args.until_caught_up;
+  opts.stop_after_rows = args.stop_after_rows;
+  opts.static_sizing = args.static_sizing;
+  opts.admin_port = args.admin_port;
+
+  auto stats = lb::run_pipeline(*cfg, opts, g_stop);
+  if (!stats) {
+    std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(stats.error().cls)).c_str(),
+                 stats.error().message.c_str());
+    return lb::exit_code(stats.error().cls);
+  }
+  std::printf("frames=%llu batches=%llu rows_in=%llu rows_applied=%llu watermark=%s\n",
+              static_cast<unsigned long long>(stats->frames),
+              static_cast<unsigned long long>(stats->batches_applied),
+              static_cast<unsigned long long>(stats->rows_in),
+              static_cast<unsigned long long>(stats->rows_applied),
+              stats->watermark.to_string().c_str());
+  return 0;
+}
+
+int cmd_resync(const Args& args) {
+  auto cfg = lb::Config::load(args.config_path);
+  if (!cfg) {
+    std::fprintf(stderr, "config: %s\n", cfg.error().message.c_str());
+    return lb::exit_code(cfg.error().cls);
+  }
+  if (auto ok = cfg->validate(); !ok) {
+    std::fprintf(stderr, "config: %s\n", ok.error().message.c_str());
+    return lb::exit_code(ok.error().cls);
+  }
+  if (args.table.empty()) {
+    std::fprintf(stderr, "resync: --table schema.name is required\n");
+    return lb::exit_code(lb::ErrorClass::config);
+  }
+  std::signal(SIGINT, on_signal);
+  std::signal(SIGTERM, on_signal);
+
+  lb::ResyncOptions opts;
+  opts.table = args.table;
+  opts.verbose = args.verbose;
+  opts.dry_run = args.dry_run;
+  opts.drop_replaced = args.drop_replaced;
+  if (args.workers > 0) opts.workers = args.workers;
+  if (args.rows_per_partition > 0) opts.rows_per_partition = args.rows_per_partition;
+  if (args.max_rounds > 0) opts.max_rounds = args.max_rounds;
+
+  auto stats = lb::run_resync(*cfg, opts, g_stop);
+  if (!stats) {
+    std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(stats.error().cls)).c_str(),
+                 stats.error().message.c_str());
+    return lb::exit_code(stats.error().cls);
+  }
+  if (args.dry_run) return 0;
+  std::printf("resynced %s: rows=%llu rounds=%d shadow_point=%s swapped_at=%s\n",
+              args.table.c_str(), static_cast<unsigned long long>(stats->rows_copied),
+              stats->rounds, stats->shadow_point.to_string().c_str(),
+              stats->swapped_at.to_string().c_str());
+  if (!stats->replaced_table.empty()) {
+    // Invariant 6: the old table is the operator's, not ours to delete.
+    std::printf("the table it replaced is kept as %s\n  drop it with: DROP TABLE %s;\n",
+                stats->replaced_table.c_str(), stats->replaced_table.c_str());
+  }
+  return 0;
+}
+
+std::expected<lb::Config, int> load_config(const Args& args) {
+  auto cfg = lb::Config::load(args.config_path);
+  if (!cfg) {
+    std::fprintf(stderr, "config: %s\n", cfg.error().message.c_str());
+    return std::unexpected(lb::exit_code(cfg.error().cls));
+  }
+  if (auto ok = cfg->validate(); !ok) {
+    std::fprintf(stderr, "config: %s\n", ok.error().message.c_str());
+    return std::unexpected(lb::exit_code(ok.error().cls));
+  }
+  return *cfg;
+}
+
+int cmd_setup_source(const Args& args) {
+  auto cfg = load_config(args);
+  if (!cfg) return cfg.error();
+  auto result = lb::setup_source(*cfg, args.dry_run);
+  if (!result) {
+    std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(result.error().cls)).c_str(),
+                 result.error().message.c_str());
+    return lb::exit_code(result.error().cls);
+  }
+  if (result->actions.empty()) {
+    std::puts("publication already matches [tables]; nothing to do");
+    return 0;
+  }
+  for (const auto& a : result->actions) {
+    std::printf("%s %s\n     -- %s\n", a.applied ? "[applied]" : "[dry-run]", a.sql.c_str(),
+                a.reason.c_str());
+  }
+  if (result->dry_run) std::puts("\nnothing was changed (--dry-run); rerun without it to apply");
+  return 0;
+}
+
+int cmd_status(const Args& args) {
+  auto cfg = load_config(args);
+  if (!cfg) return cfg.error();
+  auto st = lb::read_status(*cfg);
+  if (!st) {
+    std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(st.error().cls)).c_str(),
+                 st.error().message.c_str());
+    return lb::exit_code(st.error().cls);
+  }
+  std::printf("pipeline           %s\n", cfg->source.slot.c_str());
+  std::printf("slot               %s%s%s\n",
+              st->slot_exists ? "present" : "MISSING",
+              st->slot_exists ? (st->slot_active ? ", active" : ", idle") : "",
+              st->wal_status.empty() ? "" : (", wal_status=" + st->wal_status).c_str());
+  if (!st->invalidation_reason.empty()) {
+    std::printf("invalidated        %s\n", st->invalidation_reason.c_str());
+  }
+  std::printf("published tables   %zu\n", st->published_tables);
+  std::printf("source WAL end     %s\n", st->current_wal_end.to_string().c_str());
+  std::printf("slot restart_lsn   %s (retaining %s)\n", st->restart_lsn.to_string().c_str(),
+              lb::human_bytes(st->retained_wal_bytes).c_str());
+  std::printf("confirmed_flush    %s\n", st->confirmed_flush_lsn.to_string().c_str());
+  std::printf("sink               %s\n", st->sink_reachable ? "reachable" : "UNREACHABLE");
+  std::printf("sink watermark     %s\n", st->sink_watermark.to_string().c_str());
+  std::printf("lag                %s\n", lb::human_bytes(st->lag_bytes).c_str());
+  if (st->snapshot_partitions_done > 0) {
+    std::printf("snapshot           %llu partition(s) complete\n",
+                static_cast<unsigned long long>(st->snapshot_partitions_done));
+  }
+  return 0;
+}
+
+int cmd_doctor(const Args& args) {
+  auto cfg = load_config(args);
+  if (!cfg) return cfg.error();
+  auto st = lb::read_status(*cfg);
+  if (!st) {
+    std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(st.error().cls)).c_str(),
+                 st.error().message.c_str());
+    return lb::exit_code(st.error().cls);
+  }
+  const auto findings = lb::diagnose(*st);
+  int worst = 0;
+  for (const auto& f : findings) {
+    const char* tag = f.severity == lb::Severity::critical  ? "CRITICAL"
+                      : f.severity == lb::Severity::warning ? "WARNING "
+                                                            : "OK      ";
+    std::printf("\n[%s] %s\n", tag, f.title.c_str());
+    if (!f.detail.empty()) std::printf("         %s\n", f.detail.c_str());
+    if (!f.remediation.empty()) std::printf("   fix:  %s\n", f.remediation.c_str());
+    if (f.severity == lb::Severity::critical) worst = 2;
+    else if (f.severity == lb::Severity::warning && worst < 1) worst = 1;
+  }
+  std::printf("\n");
+  return worst == 2 ? lb::exit_code(lb::ErrorClass::slot) : 0;
+}
+
+int cmd_check(const Args& args) {
+  std::printf("lightbytes check — config: %s\n\n", args.config_path.c_str());
+
+  auto cfg = lb::Config::load(args.config_path);
+  if (!cfg) {
+    std::printf("  [FAIL] %-42s %s\n", "config parses", cfg.error().message.c_str());
+    return lb::exit_code(cfg.error().cls);
+  }
+  std::printf("  [PASS] %-42s\n", "config parses");
+
+  const auto results = lb::run_preflights(*cfg, args.offline);
+  int pass = 0, warn = 0, fail = 0, skip = 0;
+  for (const auto& r : results) {
+    std::printf("  [%s] %-42s %s\n", std::string(lb::to_string(r.status)).c_str(),
+                r.name.c_str(), r.detail.c_str());
+    switch (r.status) {
+      case lb::CheckStatus::pass: ++pass; break;
+      case lb::CheckStatus::warn: ++warn; break;
+      case lb::CheckStatus::fail: ++fail; break;
+      case lb::CheckStatus::skip: ++skip; break;
+    }
+  }
+  std::printf("\nresult: %d passed, %d warning(s), %d failed, %d skipped\n", pass + 1, warn,
+              fail, skip);
+  return lb::exit_code_for(results);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const Args args = parse_args(argc, argv);
+
+  if (args.command.empty() || args.command == "help" || args.command == "--help") {
+    print_usage();
+    return 0;
+  }
+  if (args.command == "version" || args.command == "--version") {
+    std::printf("lightbytes %s\n", lb::kVersion);
+    return 0;
+  }
+  if (args.command == "check") {
+    return cmd_check(args);
+  }
+  if (args.command == "run") {
+    return cmd_run(args);
+  }
+  if (args.command == "snapshot") {
+    return cmd_snapshot(args);
+  }
+  if (args.command == "resync") {
+    return cmd_resync(args);
+  }
+  if (args.command == "status") {
+    return cmd_status(args);
+  }
+  if (args.command == "doctor") {
+    return cmd_doctor(args);
+  }
+  if (args.command == "setup-source") {
+    return cmd_setup_source(args);
+  }
+  if (args.command == "cutover") {
+    std::fprintf(stderr, "lightbytes %s: not implemented yet (M0 harness)\n",
+                 args.command.c_str());
+    return lb::exit_code(lb::ErrorClass::internal);
+  }
+  std::fprintf(stderr, "unknown command '%s'\n\n", args.command.c_str());
+  print_usage();
+  return lb::exit_code(lb::ErrorClass::config);
+}

@@ -1,0 +1,46 @@
+# LightBytes pipeline configuration — see DESIGN.md §12.
+# A 20-line config replicates a database; defaults are the product.
+
+[source.postgres]
+dsn         = "postgres://replicator@prod-db:5432/app"
+publication = "lightbytes_pub"
+slot        = "lightbytes_main"
+
+[sink.postgres]
+dsn = "postgres://loader@replica-db:5432/replica"
+
+# [sink.snowflake]
+# account   = "acme-prod"
+# user      = "LIGHTBYTES"
+# key_file  = "/etc/lightbytes/rsa_key.p8"
+# database  = "ANALYTICS"
+# schema    = "RAW"
+# stage     = "s3://acme-stage/lightbytes/"
+# mode      = "file"            # file | streaming
+# merge_interval = "5m"         # cost/freshness knob
+
+[tables]
+include = ["public.*"]
+exclude = ["public.audit_log"]
+
+# projection pushdown: don't ship bytes through the walsender — the one
+# resource that cannot scale
+# [tables.columns]
+# "public.users" = { exclude = ["password_hash", "raw_payload"] }
+
+[limits]
+memory = "auto"               # 70% cgroup | min(4GiB, 25% RAM)
+
+# A quiet publication has nothing to acknowledge, so the slot pins every byte of
+# WAL the rest of the cluster writes. One tiny logical message per interval keeps
+# it moving. "0" disables it — only sensible if the published tables are never
+# idle, or the source is a standby (which cannot write anyway).
+[heartbeat]
+interval = "30s"
+
+# When Postgres has removed WAL this pipeline still needed, there is no
+# incremental way forward. "resnapshot" rebuilds every published table from a
+# fresh slot and carries on; each table's previous copy is kept aside, so this
+# destroys nothing. "fail" stops with the remediation instead.
+[recovery]
+on_slot_invalidation = "resnapshot"

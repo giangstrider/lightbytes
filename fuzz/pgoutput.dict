@@ -1,0 +1,56 @@
+# libFuzzer dictionary for the pgoutput parser.
+#
+# Every frame is dispatched on its first byte, so without these the fuzzer spends
+# almost all of its budget on inputs rejected at offset 0 and never reaches the
+# field parsing that actually has edges in it.
+#
+# Message tags (pgoutput protocol v1-v2).
+tag_begin="B"
+tag_message="M"
+tag_commit="C"
+tag_origin="O"
+tag_relation="R"
+tag_type="Y"
+tag_insert="I"
+tag_update="U"
+tag_delete="D"
+tag_truncate="T"
+tag_stream_start="S"
+tag_stream_stop="E"
+tag_stream_commit="c"
+tag_stream_abort="A"
+tag_begin_prepare="b"
+tag_prepare="P"
+
+# TupleData column kinds — the three-state cell distinction the parser must keep.
+cell_null="n"
+cell_unchanged_toast="u"
+cell_text="t"
+cell_binary="b"
+
+# Replica-identity markers on an old tuple.
+old_key="K"
+old_full="O"
+
+# Tuple headers: a column count of 1 and of 2, big-endian int16.
+ncols_1="\x00\x01"
+ncols_2="\x00\x02"
+
+# Lengths and oids that sit on interesting boundaries: zero, one, and the values
+# that overflow a 32-bit read.
+len_zero="\x00\x00\x00\x00"
+len_one="\x00\x00\x00\x01"
+len_max="\xff\xff\xff\xff"
+len_big="\x7f\xff\xff\xff"
+
+# Relation oid 16384 — the first user oid, and what the unit tests use.
+oid_16384="\x00\x00\x40\x00"
+
+# A plausible LSN and commit timestamp, so mutations land near valid framing.
+lsn="\x00\x00\x00\x00\x00\x00\x10\x00"
+ts="\x00\x02\x8f\x5c\x28\xf5\xc2\x8f"
+
+# Names arrive as NUL-terminated strings; an empty one is the edge case.
+nul="\x00"
+name_public="public\x00"
+name_users="users\x00"

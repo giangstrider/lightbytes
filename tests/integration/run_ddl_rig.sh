@@ -37,7 +37,7 @@ docker run -d --name "${DST}" -e POSTGRES_PASSWORD=lb -e POSTGRES_USER=lb -e POS
   -p "${DST_PORT}:5432" "postgres:${PG_VERSION}" >/dev/null
 for c in "${SRC}" "${DST}"; do
   for i in $(seq 1 60); do
-    docker exec "$c" pg_isready -U lb -d app >/dev/null 2>&1 && break
+    docker exec "$c" psql -U lb -d app -tAc "SELECT 1" >/dev/null 2>&1 && break
     [ "$i" = 60 ] && { echo "postgres $c never became ready"; exit 1; }
     sleep 1
   done

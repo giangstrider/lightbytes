@@ -34,7 +34,7 @@ docker run -d --name "${CONTAINER}" \
   -c wal_level=logical -c max_replication_slots=4 -c max_wal_senders=4 >/dev/null
 
 for i in $(seq 1 60); do
-  if docker exec "${CONTAINER}" pg_isready -U lb -d app >/dev/null 2>&1; then break; fi
+  if docker exec "${CONTAINER}" psql -U lb -d app -tAc "SELECT 1" >/dev/null 2>&1; then break; fi
   [ "$i" = 60 ] && { echo "postgres did not become ready"; exit 1; }
   sleep 1
 done

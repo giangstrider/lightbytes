@@ -4,7 +4,7 @@
 
 **North star: be to data movement what DuckDB is to analytics.** DuckDB proved that one process on one machine, engineered with hardware sympathy, covers the overwhelming majority of real analytics workloads — no cluster, no services, larger-than-memory by design. LightBytes applies the same thesis to replication: one small static binary (target < 50 MB) that moves TB-scale datasets and unbounded change streams on a single machine, in bounded memory, with graceful out-of-core spill at every stateful point, and true streaming semantics — incremental, watermarked progress over an unbounded totally-ordered input, never load-everything-then-write.
 
-> Status: v1 architecture, pre-implementation. Revised after a 4-lens performance audit (see [docs/qa/Q&A-2026-07-24.md](docs/qa/Q&A-2026-07-24.md)): the catch-up/drain regime is now a first-class design regime alongside steady state, and two Snowflake economics errors are corrected.
+> Status: Postgres→Postgres is implemented and verified on PG13–17 (see §14 for per-milestone status); the Snowflake sink is designed but not yet built. Revised after a 4-lens performance audit (see [docs/qa/Q&A-2026-07-24.md](docs/qa/Q&A-2026-07-24.md)): the catch-up/drain regime is now a first-class design regime alongside steady state, and two Snowflake economics errors are corrected.
 > Supporting research digests: [docs/research/](docs/research/) (competitive analysis, protocol notes, SIMD budgets, architecture panel).
 
 ---

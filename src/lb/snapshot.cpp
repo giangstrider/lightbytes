@@ -230,6 +230,61 @@ std::expected<SnapshotStats, Error> run_snapshot(const Config& cfg,
     return std::unexpected(r.error());
   }
 
+  // --- 3b. persist the plan; resume replays it verbatim ---
+  //
+  // Partition boundaries derive from relpages/reltuples, which autovacuum
+  // moves under us. Re-planning on resume would produce DIFFERENT ranges than
+  // the ones already recorded as done, so completed rows get copied again.
+  // The plan is therefore written once and replayed, never recomputed.
+  if (auto r = ledger->query(
+          "CREATE TABLE IF NOT EXISTS lightbytes.snapshot_plan ("
+          "  pipeline_id text NOT NULL,"
+          "  partition_id text NOT NULL,"
+          "  schema_name text NOT NULL,"
+          "  table_name text NOT NULL,"
+          "  start_block bigint NOT NULL,"
+          "  end_block bigint NOT NULL,"
+          "  PRIMARY KEY (pipeline_id, partition_id))");
+      !r) {
+    return std::unexpected(r.error());
+  }
+
+  {
+    auto stored = ledger->query(
+        "SELECT partition_id, schema_name, table_name, start_block, end_block "
+        "FROM lightbytes.snapshot_plan WHERE pipeline_id = $1 ORDER BY partition_id",
+        {cfg.source.slot});
+    if (!stored) return std::unexpected(stored.error());
+
+    if (stored->rows() > 0) {
+      plan.partitions.clear();
+      for (int i = 0; i < stored->rows(); ++i) {
+        Partition p;
+        p.schema = std::string(stored->get(i, 1));
+        p.table = std::string(stored->get(i, 2));
+        p.start_block = static_cast<std::uint32_t>(std::stoull(std::string(stored->get(i, 3))));
+        p.end_block = static_cast<std::uint32_t>(std::stoull(std::string(stored->get(i, 4))));
+        plan.partitions.push_back(std::move(p));
+      }
+      if (opts.verbose) {
+        std::printf("replaying stored plan: %zu partition(s)\n", plan.partitions.size());
+      }
+    } else {
+      for (const auto& p : plan.partitions) {
+        if (auto r = ledger->query(
+                "INSERT INTO lightbytes.snapshot_plan (pipeline_id, partition_id, "
+                "schema_name, table_name, start_block, end_block) "
+                "VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+                {cfg.source.slot, p.id(), p.schema, p.table, std::to_string(p.start_block),
+                 std::to_string(p.end_block)});
+            !r) {
+          return std::unexpected(r.error());
+        }
+      }
+    }
+    stats.partitions_total = plan.partitions.size();
+  }
+
   std::vector<Partition> todo;
   {
     auto done = ledger->query(

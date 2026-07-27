@@ -37,7 +37,7 @@ docker run -d --name "${DST}" -e POSTGRES_PASSWORD=lb -e POSTGRES_USER=lb -e POS
   -p "${DST_PORT}:5432" "postgres:${PG_VERSION}" >/dev/null
 for c in "${SRC}" "${DST}"; do
   for i in $(seq 1 60); do
-    docker exec "$c" pg_isready -U lb -d app >/dev/null 2>&1 && break
+    docker exec "$c" psql -U lb -d app -tAc "SELECT 1" >/dev/null 2>&1 && break
     [ "$i" = 60 ] && { echo "postgres $c never became ready"; exit 1; }
     sleep 1
   done
@@ -108,7 +108,7 @@ compare "snapshot -> CDC handoff"
 
 say "3) interrupted snapshot resumes per partition"
 # Fresh pipeline on the same data: kill the snapshot, then resume it.
-docker exec -i "${DST}" psql -U lb -d app -q -c "DROP TABLE IF EXISTS public.events, public.small CASCADE; TRUNCATE lightbytes.snapshot_progress; TRUNCATE lightbytes.apply_progress;" >/dev/null
+docker exec -i "${DST}" psql -U lb -d app -q -c "DROP TABLE IF EXISTS public.events, public.small CASCADE; TRUNCATE lightbytes.snapshot_progress; TRUNCATE lightbytes.apply_progress; TRUNCATE lightbytes.snapshot_plan;" >/dev/null
 src_psql -c "SELECT pg_drop_replication_slot('lightbytes_snap');" >/dev/null
 
 # Small partitions so the snapshot is genuinely interruptible mid-way.
@@ -117,6 +117,9 @@ snap_pid=$!
 sleep 0.6
 kill -9 "${snap_pid}" 2>/dev/null || true
 wait "${snap_pid}" 2>/dev/null || true
+# Disturb the source's planner stats between the kill and the resume: a
+# re-planning implementation produces different ranges here and duplicates rows.
+src_psql -c "ANALYZE public.events;" >/dev/null
 partial=$(dst_psql -tAc "SELECT count(*) FROM lightbytes.snapshot_progress")
 total_rows=$(dst_psql -tAc "SELECT count(*) FROM public.events")
 echo "   killed mid-snapshot after ${partial} partition(s), ${total_rows} rows landed"

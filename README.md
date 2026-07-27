@@ -28,12 +28,13 @@ PG_VERSION=17 tests/integration/run_check_rig.sh ./build/lightbytes     # prefli
 PG_VERSION=17 tests/integration/run_cdc_rig.sh ./build/lightbytes       # CDC + hard kills
 PG_VERSION=17 tests/integration/run_snapshot_rig.sh ./build/lightbytes  # parallel load + resume
 PG_VERSION=17 tests/integration/run_ddl_rig.sh ./build/lightbytes       # schema evolution
+PG_VERSION=17 tests/integration/run_heartbeat_rig.sh ./build/lightbytes # idle slot hygiene
 ```
 
 ## Usage
 
 ```sh
-lightbytes check --config pipeline.toml         # 11 preflights against source and sink
+lightbytes check --config pipeline.toml         # 12 preflights against source and sink
 lightbytes setup-source --config pipeline.toml  # create/reconcile publication (--dry-run)
 lightbytes snapshot --config pipeline.toml      # parallel initial load (--resume, --workers N)
 lightbytes run --config pipeline.toml           # stream CDC; /metrics on 127.0.0.1:7644

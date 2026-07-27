@@ -231,6 +231,62 @@ LB_TEST(pivot_rejects_protocol_violations) {
   LB_CHECK(!pivot.consume(begin(0x6100, 13), now).has_value());
 }
 
+LB_TEST(pivot_reports_rows_it_is_still_holding) {
+  // The pipeline's caught-up test used to consider only sealed batches. A
+  // committed transaction whose batch has not sealed yet is invisible there, so
+  // the pivot looks idle while it still holds rows — and treating that as caught
+  // up lets the reported flush position cover rows that are only in memory.
+  lb::Pivot pivot;  // default policy: nothing triggers at a fixed `now`
+  const auto now = std::chrono::steady_clock::now();
+  LB_CHECK(pivot.consume(users_relation(), now).has_value());
+  LB_CHECK(pivot.buffered_rows() == 0);
+
+  std::string v = "x";
+  lb::pgoutput::InsertMsg ins;
+  ins.rel_oid = 16384;
+  ins.new_tuple.cells = {text_cell(v), text_cell(v), text_cell(v)};
+
+  LB_CHECK(pivot.consume(begin(0xA000, 20), now).has_value());
+  LB_CHECK(pivot.consume(ins, now).has_value());
+  LB_CHECK(pivot.consume(ins, now).has_value());
+  const auto out = pivot.consume(commit(0xA000), now);
+  LB_CHECK(out.has_value() && out->sealed.empty());
+
+  // The trap: not in a transaction, nothing sealed, yet two rows are held.
+  LB_CHECK(!pivot.in_transaction());
+  LB_CHECK(pivot.buffered_rows() == 2);
+
+  const auto flushed = pivot.flush();
+  LB_CHECK(flushed.sealed.size() == 1);
+  LB_CHECK(pivot.buffered_rows() == 0);
+}
+
+LB_TEST(pivot_counts_streamed_rows_as_buffered_too) {
+  // Mid-stream the pivot is neither in a transaction nor holding an open batch,
+  // but a large in-progress transaction can be sitting in per-xid staging.
+  lb::Pivot pivot;
+  const auto now = std::chrono::steady_clock::now();
+  LB_CHECK(pivot.consume(users_relation(), now).has_value());
+
+  std::string v = "x";
+  lb::pgoutput::InsertMsg ins;
+  ins.rel_oid = 16384;
+  ins.new_tuple.cells = {text_cell(v), text_cell(v), text_cell(v)};
+
+  LB_CHECK(pivot.consume(lb::pgoutput::StreamStartMsg{.xid = 900}, now).has_value());
+  for (int i = 0; i < 4; ++i) LB_CHECK(pivot.consume(ins, now).has_value());
+  LB_CHECK(pivot.consume(lb::pgoutput::StreamStopMsg{}, now).has_value());
+
+  LB_CHECK(!pivot.in_transaction());
+  LB_CHECK(!pivot.in_stream());
+  LB_CHECK(pivot.buffered_rows() == 4);
+
+  LB_CHECK(pivot.consume(
+                   lb::pgoutput::StreamCommitMsg{.xid = 900, .commit_lsn = lb::Lsn{0xB000}}, now)
+               .has_value());
+  LB_CHECK(pivot.buffered_rows() == 0);
+}
+
 LB_TEST(relation_cache_tracks_epochs) {
   lb::RelationCache cache;
   const auto [a, change_a] = cache.apply(users_relation());

@@ -115,6 +115,87 @@ LB_TEST(config_unparsable_file_is_config_error) {
   if (!cfg) LB_CHECK(cfg.error().cls == lb::ErrorClass::config);
 }
 
+LB_TEST(heartbeat_defaults_on_and_is_configurable) {
+  // A quiet publication pinning WAL is the outage this prevents, so the default
+  // has to be the safe one — an absent [heartbeat] section still gets a heartbeat.
+  const auto default_path = write_temp_config("lb_hb_default.toml", R"toml(
+[source.postgres]
+dsn         = "postgres://x"
+publication = "p"
+slot        = "s"
+[sink.postgres]
+dsn = "postgres://y"
+)toml");
+  const auto defaulted = lb::Config::load(default_path);
+  LB_CHECK(defaulted.has_value());
+  if (defaulted) {
+    const auto interval = lb::parse_duration(defaulted->heartbeat.interval, "x");
+    LB_CHECK(interval.has_value() && interval->count() == 30);
+  }
+
+  const auto path = write_temp_config("lb_hb_off.toml", R"toml(
+[source.postgres]
+dsn         = "postgres://x"
+publication = "p"
+slot        = "s"
+[sink.postgres]
+dsn = "postgres://y"
+[heartbeat]
+interval = "0"
+)toml");
+  const auto off = lb::Config::load(path);
+  LB_CHECK(off.has_value());
+  if (off) {
+    LB_CHECK(off->heartbeat.interval == "0");
+    LB_CHECK(off->validate().has_value());
+  }
+
+  const auto bad = write_temp_config("lb_hb_bad.toml", R"toml(
+[source.postgres]
+dsn         = "postgres://x"
+publication = "p"
+slot        = "s"
+[sink.postgres]
+dsn = "postgres://y"
+[heartbeat]
+interval = "every so often"
+)toml");
+  const auto broken = lb::Config::load(bad);
+  LB_CHECK(broken.has_value());
+  if (broken) {
+    const auto ok = broken->validate();
+    LB_CHECK(!ok.has_value());
+    if (!ok) LB_CHECK(ok.error().cls == lb::ErrorClass::config);
+  }
+}
+
+LB_TEST(duration_parses) {
+  const auto s = lb::parse_duration("30s", "f");
+  LB_CHECK(s.has_value() && s->count() == 30);
+  const auto m = lb::parse_duration("5m", "f");
+  LB_CHECK(m.has_value() && m->count() == 300);
+  const auto h = lb::parse_duration("2h", "f");
+  LB_CHECK(h.has_value() && h->count() == 7200);
+  const auto bare = lb::parse_duration("45", "f");
+  LB_CHECK(bare.has_value() && bare->count() == 45);
+
+  // Both spellings of "don't".
+  const auto zero = lb::parse_duration("0", "f");
+  LB_CHECK(zero.has_value() && zero->count() == 0);
+  const auto off = lb::parse_duration("off", "f");
+  LB_CHECK(off.has_value() && off->count() == 0);
+
+  LB_CHECK(!lb::parse_duration("", "f").has_value());
+  LB_CHECK(!lb::parse_duration("soon", "f").has_value());
+  LB_CHECK(!lb::parse_duration("10 minutes", "f").has_value());
+  // The field name has to reach the message; that is how it is actionable.
+  const auto err = lb::parse_duration("nope", "heartbeat.interval");
+  LB_CHECK(!err.has_value());
+  if (!err) {
+    LB_CHECK(err.error().message.find("heartbeat.interval") != std::string::npos);
+  }
+}
+
 LB_TEST(memory_limit_parses) {
   const auto auto_v = lb::parse_memory_limit("auto");
   LB_CHECK(auto_v.has_value() && !auto_v->has_value());

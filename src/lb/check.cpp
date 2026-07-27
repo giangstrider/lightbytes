@@ -200,6 +200,42 @@ void check_wal_keep_size(const pg::Conn& conn, std::vector<CheckResult>& out) {
   }
 }
 
+void check_heartbeat(const pg::Conn& conn, const Config& cfg, std::vector<CheckResult>& out) {
+  const auto interval = parse_duration(cfg.heartbeat.interval, "heartbeat.interval");
+  if (!interval || interval->count() == 0) {
+    add(out, CheckStatus::skip, "heartbeat can write to the source",
+        "heartbeat.interval = " + cfg.heartbeat.interval);
+    return;
+  }
+  // Deliberately read-only: `check` must not leave WAL records behind just for
+  // having been run. This asks the two questions that make the heartbeat
+  // disable itself at runtime, so the operator learns about it here instead of
+  // from WAL retention later.
+  const auto res = conn.query(
+      "SELECT pg_is_in_recovery()::text, "
+      "       has_function_privilege(current_user, "
+      "         'pg_logical_emit_message(boolean,text,text)', 'execute')::text");
+  if (!res || res->rows() < 1) {
+    add(out, CheckStatus::warn, "heartbeat can write to the source",
+        res ? "could not determine" : res.error().message);
+    return;
+  }
+  if (res->get(0, 0) == "true") {
+    add(out, CheckStatus::warn, "heartbeat can write to the source",
+        "source is a standby — the heartbeat will disable itself; the primary's own "
+        "traffic has to keep the slot moving");
+    return;
+  }
+  if (res->get(0, 1) != "true") {
+    add(out, CheckStatus::warn, "heartbeat can write to the source",
+        "no EXECUTE on pg_logical_emit_message — grant it, or set heartbeat.interval = 0 "
+        "and accept that a quiet publication pins WAL");
+    return;
+  }
+  add(out, CheckStatus::pass, "heartbeat can write to the source",
+      "every " + std::to_string(interval->count()) + "s");
+}
+
 }  // namespace
 
 std::vector<CheckResult> run_preflights(const Config& cfg, bool offline) {
@@ -240,6 +276,7 @@ std::vector<CheckResult> run_preflights(const Config& cfg, bool offline) {
   check_replica_identities(*source, cfg, out);
   check_slot_capacity(*source, cfg, out);
   check_wal_keep_size(*source, out);
+  check_heartbeat(*source, cfg, out);
 
   // -- sinks --
   if (cfg.sink_postgres) {

@@ -16,6 +16,7 @@ Each of these has been run and observed passing, not merely written.
 | Snapshot → CDC handoff | Same rig: changes after the consistent point arrive with no gap or duplicate. |
 | Schema evolution | `run_ddl_rig.sh`: ADD COLUMN mid-stream, DROP COLUMN leaving destination data intact, ADD/DROP churn — common columns hash identical. |
 | Preflights | `run_check_rig.sh`: healthy source passes; missing replica identity exits 12; unreachable source exits 11. |
+| Idle slot hygiene | `run_heartbeat_rig.sh` on PG13 and PG17: ~114 MB of WAL written to an *unpublished* table while the publication is quiet, and the slot came out of it retaining **824 bytes**. `restart_lsn` and the destination watermark both advanced; 21 heartbeats emitted, 21 round-tripped, 0 failures. Rows written after the idle advance still arrive, including across a SIGKILL — that is what proves the advance does not overshoot the replay guard. `interval = 0` emits nothing. |
 | Streamed transactions (proto v2) | Source with `logical_decoding_work_mem=64kB`: a 50k-row transaction replicated exactly; a rolled-back 40k-row transaction left zero rows. |
 | Parquet writer | pyarrow reads the files back — NULLs, UTF-8, zstd, and the CDC metadata columns with the unchanged-mask. |
 | JWT (RS256) | pyjwt validates the signature and reads back the exact claims. |
@@ -36,7 +37,18 @@ Each of these has been run and observed passing, not merely written.
 3. ~~`run_snapshot_rig.sh` has never passed on PG13.~~ **Resolved** — CI's
    `live-check` job runs all four rigs on PG 13/14/15/16/17 and passes.
 
-Gaps (2) and (3) are now closed by CI. Gap 1 remains and needs an account.
+4. **The heartbeat has only been run on PG13 and PG17 locally**, not on 14/15/16
+   — CI covers those. The two claims it was written to settle both held:
+   - a transactional `pg_logical_emit_message` does reach the client on PG13,
+     where pgoutput has no `messages` option, via the empty transaction around
+     it (skipping empty transactions is a PG15 optimisation). 21/21 round trips
+     observed on PG13, same as on PG17;
+   - persisting the idle end-of-WAL as the destination watermark did not
+     overshoot: rows written after the advance arrived, and again across a
+     SIGKILL.
+
+Gaps (2) and (3) above are closed by CI. Gap 1 needs an account; gap 4 needs the
+CI matrix, which covers the three versions this machine has not run.
 
 ### Two CI jobs are parked (`workflow_dispatch` only)
 
@@ -62,9 +74,10 @@ documented in `.github/workflows/ci.yml` where the work would happen:
 
 ## Next work, in the order I'd take it
 
-1. **Finish v0.4**: heartbeat for idle databases (`pg_logical_emit_message` so
-   quiet publications don't pin WAL), shadow-swap `resync --table`, and the
-   slot-invalidation → auto-resnapshot state machine. All rig-testable.
+1. **Finish v0.4**: ✅ heartbeat for idle publications; ⬜ shadow-swap
+   `resync --table`; ⬜ slot-invalidation → auto-resnapshot state machine. The
+   remaining two are rig-testable and share machinery — resync is the recovery
+   path the invalidation state machine drives, so it comes first.
 2. **A Snowflake rig**, once an account exists. Highest-value single item —
    it converts the largest block of unverified code into verified code.
 3. **Vendor libpq/OpenSSL/curl/zstd** so `-static` works and the
@@ -93,3 +106,20 @@ integration rig; none from unit tests.
 The last one only failed loudly because the mirrored primary key turned silent
 duplication into a constraint violation — worth remembering when weighing
 whether a constraint is "just" defensive.
+
+### One hazard closed without a failing test
+
+The idle-advance path treated "no sealed batch pending and not inside a
+transaction" as caught up. The pivot can be in exactly that state while still
+holding committed rows in an unsealed batch, so a keepalive arriving in the
+~50 ms before the next flush check could push the reported flush position past
+rows that existed only in memory. A SIGKILL there loses them, because
+`START_REPLICATION` clamps `start_lsn` up to `confirmed_flush`.
+
+This was found by reading the path while extending it, not by a rig, and it has
+never been observed firing — the window is narrow and needs a keepalive to land
+inside it. It is listed separately from the table above for that reason. The fix
+is `Pivot::buffered_rows()`, unit-tested for both the unsealed-batch and
+streamed-staging shapes. It mattered enough to fix first because persisting the
+same position as the destination watermark turns "the slot rewound too far" into
+"the replay guard drops real data".

@@ -53,6 +53,7 @@ add_library(lb_core
   src/lb/drain.cpp
   src/lb/format/parquet.cpp
   src/lb/format/thrift.cpp
+  src/lb/heartbeat.cpp
   src/lb/http.cpp
   src/lb/pg/conn.cpp
   src/lb/pg/replication.cpp
@@ -92,6 +93,7 @@ if(LB_BUILD_TESTS)
     tests/test_pgoutput_parser.cpp
     tests/test_pivot.cpp
     tests/test_drain.cpp
+    tests/test_heartbeat.cpp
     tests/test_parquet.cpp
     tests/test_sigv4.cpp
     tests/test_snowflake.cpp

@@ -53,6 +53,12 @@ class Pivot {
   bool in_stream() const { return in_stream_; }
   std::size_t staged_transactions() const { return staged_.size(); }
   std::uint64_t staged_rows() const;
+
+  // Every row held here and not yet handed to the sink: open batches plus
+  // per-xid streaming buffers. The pipeline must see zero before it may treat
+  // the stream as caught up — reporting a flush position that covers rows still
+  // sitting in memory would let the slot advance past them (see pipeline.cpp).
+  std::uint64_t buffered_rows() const;
   Lsn current_commit_lsn() const { return txn_commit_lsn_; }
   std::uint64_t batches_sealed() const { return next_batch_id_ - 1; }
 

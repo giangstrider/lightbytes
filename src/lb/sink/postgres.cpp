@@ -103,6 +103,25 @@ std::expected<Lsn, Error> PostgresSink::read_watermark() {
   return watermark_;
 }
 
+std::expected<void, Error> PostgresSink::advance_watermark(Lsn lsn) {
+  if (lsn.value <= watermark_.value) return {};
+  // One statement, so it is its own transaction — there is no data to keep it
+  // company. GREATEST makes the row monotonic even if two processes race here
+  // during a handover: a watermark that moved backwards would re-apply data.
+  auto res = conn_.query(
+      "INSERT INTO lightbytes.apply_progress "
+      "  (pipeline_id, last_applied_commit_lsn, last_batch_id, updated_at) "
+      "VALUES ($1, $2::pg_lsn, 0, now()) "
+      "ON CONFLICT (pipeline_id) DO UPDATE SET "
+      "  last_applied_commit_lsn = GREATEST(lightbytes.apply_progress.last_applied_commit_lsn, "
+      "                                     EXCLUDED.last_applied_commit_lsn), "
+      "  updated_at = now()",
+      {pipeline_id_, lsn.to_string()});
+  if (!res) return std::unexpected(res.error());
+  watermark_ = lsn;
+  return {};
+}
+
 std::expected<void, Error> PostgresSink::ensure_target_table(const RelationInfo& rel) {
   // Built-in type OIDs are stable across Postgres versions, so the target can
   // resolve the source's type OIDs against its own catalog. Custom types would

@@ -64,6 +64,8 @@ jobs:
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_snapshot_rig.sh ./build/lightbytes
       - name: DDL rig — schema evolution (postgres:${{ matrix.pg }})
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_ddl_rig.sh ./build/lightbytes
+      - name: Heartbeat rig — quiet publication must not pin WAL (postgres:${{ matrix.pg }})
+        run: PG_VERSION=${{ matrix.pg }} tests/integration/run_heartbeat_rig.sh ./build/lightbytes
 
   sanitize:
     strategy:

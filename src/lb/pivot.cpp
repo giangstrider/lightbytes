@@ -203,6 +203,14 @@ std::uint64_t Pivot::staged_rows() const {
   return total;
 }
 
+std::uint64_t Pivot::buffered_rows() const {
+  std::uint64_t total = staged_rows();
+  for (const auto& [oid, batch] : open_) {
+    if (batch) total += batch->rows();
+  }
+  return total;
+}
+
 Pivot::Output Pivot::flush() {
   Output out;
   // Only safe between transactions; mid-transaction flushes would break the

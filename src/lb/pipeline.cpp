@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "lb/drain.hpp"
+#include "lb/heartbeat.hpp"
 #include "lb/http.hpp"
 #include "lb/metrics.hpp"
 #include "lb/pg/replication.hpp"
@@ -21,6 +22,11 @@ namespace {
 
 constexpr auto kPollTimeout = std::chrono::milliseconds(100);
 
+// How often the idle path persists the watermark to the destination. Frequent
+// enough that `status` lag stays honest while a publication is quiet, rare
+// enough to be invisible next to the apply traffic it replaces.
+constexpr auto kIdleWatermarkInterval = std::chrono::seconds(10);
+
 struct Counters {
   Counter& frames;
   Counter& batches;
@@ -28,6 +34,13 @@ struct Counters {
   Counter& rows_applied;
   Gauge& watermark;
   Gauge& slot_lag;
+  Gauge& heartbeat_enabled;
+  Counter& heartbeat_emitted;
+  Counter& heartbeat_failures;
+  Counter& heartbeat_roundtrips;
+  Gauge& heartbeat_rtt_ms;
+  Counter& idle_watermark_advances;
+  Counter& idle_watermark_failures;
 };
 
 Counters make_counters() {
@@ -39,6 +52,13 @@ Counters make_counters() {
       .rows_applied = reg.counter("lb_rows_applied_total"),
       .watermark = reg.gauge("lb_watermark_lsn"),
       .slot_lag = reg.gauge("lb_slot_lag_bytes"),
+      .heartbeat_enabled = reg.gauge("lb_heartbeat_enabled"),
+      .heartbeat_emitted = reg.counter("lb_heartbeat_emitted_total"),
+      .heartbeat_failures = reg.counter("lb_heartbeat_failures_total"),
+      .heartbeat_roundtrips = reg.counter("lb_heartbeat_roundtrips_total"),
+      .heartbeat_rtt_ms = reg.gauge("lb_heartbeat_rtt_ms"),
+      .idle_watermark_advances = reg.counter("lb_idle_watermark_advances_total"),
+      .idle_watermark_failures = reg.counter("lb_idle_watermark_advance_failures_total"),
   };
 }
 
@@ -131,6 +151,29 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
     }
   }
 
+  // Heartbeat: writes a decodable record into the source so a quiet publication
+  // still advances the slot. Degrading is always preferable to stopping, so an
+  // unusable interval is the only fatal case here (config.validate() catches it
+  // first; this keeps run_pipeline correct when called directly).
+  const auto hb_interval = parse_duration(cfg.heartbeat.interval, "heartbeat.interval");
+  if (!hb_interval) return std::unexpected(hb_interval.error());
+  auto heartbeat = Heartbeat::create(cfg.source.dsn, cfg.source.slot, *hb_interval);
+  counters.heartbeat_enabled.set(heartbeat.enabled() ? 1 : 0);
+  if (opts.verbose) {
+    if (heartbeat.enabled()) {
+      std::printf("heartbeat every %llds\n",
+                  static_cast<long long>(heartbeat.interval().count()));
+    } else {
+      std::puts("heartbeat disabled (heartbeat.interval = 0)");
+    }
+  }
+  // The LSN of the last emitted record, until the stream reports it is past it.
+  struct PendingHeartbeat {
+    Lsn lsn;
+    std::chrono::steady_clock::time_point at;
+  };
+  std::optional<PendingHeartbeat> pending_heartbeat;
+
   DrainController drain;
   if (opts.static_sizing) drain.pin_tail();
   Pivot pivot(drain.sizing().seal);
@@ -141,6 +184,9 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
   std::size_t pending_rows = 0;
   auto pending_since = std::chrono::steady_clock::now();
   auto last_flush_check = std::chrono::steady_clock::now();
+  // Epoch, so the first caught-up moment records a watermark instead of waiting
+  // out an interval that has no work in it.
+  std::chrono::steady_clock::time_point last_idle_watermark{};
 
   const auto apply_pending = [&]() -> std::expected<void, Error> {
     if (pending.empty()) return {};
@@ -191,9 +237,24 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
     }
   };
 
+  // A heartbeat has round-tripped once the server has told us it is past the LSN
+  // it wrote — which proves the whole source-to-client path is live regardless of
+  // whether this server version forwards the message itself or only the
+  // transaction around it.
+  const auto observe_heartbeat = [&](std::chrono::steady_clock::time_point now) {
+    if (!pending_heartbeat) return;
+    if (stream->received_lsn().value < pending_heartbeat->lsn.value) return;
+    counters.heartbeat_roundtrips.add();
+    counters.heartbeat_rtt_ms.set(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - pending_heartbeat->at)
+            .count());
+    pending_heartbeat.reset();
+  };
+
   while (!stop.load(std::memory_order_relaxed)) {
     auto frame = stream->next(kPollTimeout);
     if (!frame) return std::unexpected(frame.error());
+    observe_heartbeat(std::chrono::steady_clock::now());
 
     if (frame->has_value()) {
       counters.frames.add();
@@ -240,7 +301,29 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
       if (auto r = maybe_apply(/*force=*/true); !r) return std::unexpected(r.error());
     }
 
-    const bool caught_up = pending.empty() && !pivot.in_transaction();
+    // Only on the idle path: if frames are arriving then the publication is
+    // already generating the traffic a heartbeat exists to fake.
+    if (auto emitted = heartbeat.maybe_emit(now); emitted) {
+      if (emitted->has_value()) {
+        counters.heartbeat_emitted.add();
+        pending_heartbeat = PendingHeartbeat{**emitted, now};
+      }
+    } else {
+      // Never fatal — the slot keeps advancing from real traffic, and `doctor`
+      // reports the WAL retention this was meant to prevent.
+      counters.heartbeat_failures.add();
+      counters.heartbeat_enabled.set(heartbeat.enabled() ? 1 : 0);
+      if (opts.verbose) {
+        std::printf("heartbeat: %s%s\n", emitted.error().message.c_str(),
+                    heartbeat.enabled() ? "" : " (heartbeat disabled)");
+      }
+    }
+
+    // `pending` alone is not enough: the pivot can hold committed rows in an
+    // open batch between flush checks, and treating that as caught up would
+    // report a flush position covering rows that are still only in memory.
+    const bool caught_up =
+        pending.empty() && pivot.buffered_rows() == 0 && !pivot.in_transaction();
     if (caught_up) {
       // Quiet publication: advance to the server's end-of-WAL so the slot does
       // not pin WAL generated by unrelated activity.
@@ -250,6 +333,27 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
       const auto lag = end_of_wal > stats.watermark.value ? end_of_wal - stats.watermark.value : 0;
       counters.slot_lag.set(static_cast<std::int64_t>(lag));
       retune(lag);
+      // Record that position in the destination too. Safe for exactly the reason
+      // the slot advance above is: nothing is in flight, so everything at or
+      // below it is durable. Both values come from the server (a keepalive's
+      // end-of-WAL, or a frame's), never computed here — this is the same
+      // discipline as feedback LSNs, which are sent as-is and never +1.
+      if (end_of_wal > stats.watermark.value &&
+          now - last_idle_watermark >= kIdleWatermarkInterval) {
+        last_idle_watermark = now;
+        if (auto r = sink->advance_watermark(Lsn{end_of_wal}); r) {
+          stats.watermark = Lsn{end_of_wal};
+          counters.watermark.set(static_cast<std::int64_t>(end_of_wal));
+          counters.idle_watermark_advances.add();
+        } else {
+          // Bookkeeping, not data: a sink blip must not kill an otherwise idle
+          // pipeline. The next real batch reports the sink failure loudly.
+          counters.idle_watermark_failures.add();
+          if (opts.verbose) {
+            std::printf("watermark advance deferred: %s\n", r.error().message.c_str());
+          }
+        }
+      }
       // Caught up = everything that existed when we started has been consumed.
       if (opts.stop_when_caught_up && end_of_wal >= catch_up_target.value) break;
     }

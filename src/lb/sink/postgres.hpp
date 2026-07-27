@@ -48,6 +48,21 @@ class PostgresSink {
   // dropped (replay guard). Returns stats including the new watermark.
   std::expected<ApplyStats, Error> apply(const std::vector<BatchPtr>& batches);
 
+  // Moves the recorded watermark forward with no rows attached, and never
+  // backwards.
+  //
+  // ONLY legal when everything at or below `lsn` is already durable here: the
+  // watermark is also the replay guard, so recording a position we have not
+  // applied would make the guard drop real data. The pipeline calls this from
+  // the idle-advance path, where the stream is caught up and nothing is
+  // buffered — the same precondition that lets it advance the slot.
+  //
+  // Without it the progress row freezes while a publication is quiet even though
+  // the slot keeps moving, which makes `status` lag meaningless and leaves
+  // restart depending on START_REPLICATION clamping start_lsn up to
+  // confirmed_flush — the clamp this project deliberately does not rely on.
+  std::expected<void, Error> advance_watermark(Lsn lsn);
+
   // Creates the destination table if missing, mirroring the source relation's
   // column names and built-in types.
   std::expected<void, Error> ensure_target_table(const RelationInfo& rel);

@@ -80,6 +80,10 @@ std::expected<Config, Error> Config::load(const std::string& path) {
     if (auto v = get_string(*limits, "memory"); !v.empty()) cfg.limits.memory = v;
   }
 
+  if (const auto* hb = root.get_as<toml::table>("heartbeat")) {
+    if (auto v = get_string(*hb, "interval"); !v.empty()) cfg.heartbeat.interval = v;
+  }
+
   return cfg;
 }
 
@@ -107,6 +111,9 @@ std::expected<void, Error> Config::validate() const {
   }
   if (auto mem = parse_memory_limit(limits.memory); !mem) {
     return std::unexpected(mem.error());
+  }
+  if (auto hb = parse_duration(heartbeat.interval, "heartbeat.interval"); !hb) {
+    return std::unexpected(hb.error());
   }
   return {};
 }
@@ -136,6 +143,30 @@ std::expected<std::optional<std::uint64_t>, Error> parse_memory_limit(const std:
         "limits.memory: unknown suffix '" + suffix + "' (use KiB, MiB, GiB, or bytes)"});
   }
   return std::optional<std::uint64_t>{number * multiplier};
+}
+
+std::expected<std::chrono::seconds, Error> parse_duration(const std::string& text,
+                                                          std::string_view field) {
+  const auto fail = [&](std::string msg) {
+    return std::unexpected(Error{ErrorClass::config, std::string(field) + ": " + std::move(msg)});
+  };
+  if (text == "off") return std::chrono::seconds{0};
+  std::uint64_t number = 0;
+  const char* end = text.data() + text.size();
+  const auto [rest, ec] = std::from_chars(text.data(), end, number, 10);
+  if (ec != std::errc{} || rest == text.data()) return fail("cannot parse '" + text + "'");
+  const std::string suffix(rest, end);
+  std::uint64_t multiplier = 1;  // bare number = seconds
+  if (suffix == "s" || suffix.empty()) {
+    multiplier = 1;
+  } else if (suffix == "m") {
+    multiplier = 60;
+  } else if (suffix == "h") {
+    multiplier = 3600;
+  } else {
+    return fail("unknown suffix '" + suffix + "' (use s, m, h, or bare seconds)");
+  }
+  return std::chrono::seconds{static_cast<std::int64_t>(number * multiplier)};
 }
 
 bool is_valid_slot_name(const std::string& name) {

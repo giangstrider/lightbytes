@@ -21,7 +21,7 @@ Postgres → Postgres works and is rig-verified on PG 13–17. Snowflake is
 **experimental** (see the caveat in `src/lb/sink/snowflake.hpp`).
 
 ```
-lightbytes check         11 preflights against source and sink
+lightbytes check         12 preflights against source and sink
 lightbytes setup-source  create/reconcile publication (+ PG15 column lists)
 lightbytes snapshot      parallel CTID load (--resume, --workers, --rows-per-partition)
 lightbytes run           stream CDC; /metrics + /healthz on 127.0.0.1:7644
@@ -61,7 +61,7 @@ Two tiers, and both matter:
   fixed so far came from a rig, not from unit tests.
 
 ```sh
-for r in check cdc snapshot ddl; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
+for r in check cdc snapshot ddl heartbeat; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
 PG_VERSION=13 tests/integration/run_cdc_rig.sh ./build/lightbytes   # oldest supported
 ```
 
@@ -133,6 +133,18 @@ that the kill actually interrupted something.
   crash restart hands-free.
 - **`pg_isready` lies during initdb.** It can succeed against the temporary
   bootstrap server before the target database exists; rigs query the database.
+- **"Caught up" is not "nothing pending".** The pivot can hold committed rows in
+  an unsealed batch, and a streamed transaction can sit in per-xid staging —
+  neither shows up in the sink's pending list, and in both cases
+  `in_transaction()` is false. Anything that reports a flush position (idle
+  advance, watermark persistence) must check `Pivot::buffered_rows()` too, or the
+  slot can advance past rows that exist only in memory.
+- **pgoutput's empty-transaction behaviour is version-dependent.** PG13/14 send
+  Begin/Commit for a transaction with nothing published in it; PG15 started
+  skipping them (and sends a keepalive instead). Anything that reasons about "the
+  publication is quiet" behaves differently on either side of that line — the
+  heartbeat sidesteps it by watching the LSN `pg_logical_emit_message` returns
+  rather than the message coming back.
 
 ## Style
 

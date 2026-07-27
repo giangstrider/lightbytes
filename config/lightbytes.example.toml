@@ -30,3 +30,10 @@ exclude = ["public.audit_log"]
 
 [limits]
 memory = "auto"               # 70% cgroup | min(4GiB, 25% RAM)
+
+# A quiet publication has nothing to acknowledge, so the slot pins every byte of
+# WAL the rest of the cluster writes. One tiny logical message per interval keeps
+# it moving. "0" disables it — only sensible if the published tables are never
+# idle, or the source is a standby (which cannot write anyway).
+[heartbeat]
+interval = "30s"

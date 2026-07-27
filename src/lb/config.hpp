@@ -1,10 +1,12 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "lb/error.hpp"
@@ -46,12 +48,22 @@ struct Limits {
   std::string memory = "auto";
 };
 
+struct HeartbeatConfig {
+  // On by default. A quiet publication that never acknowledges anything leaves
+  // the slot pinning WAL that unrelated activity generated — the classic
+  // CDC-caused disk-full — so the safe setting is the one you get for free.
+  // The cost is one ~100-byte WAL record per interval on the source.
+  // "0" or "off" disables it.
+  std::string interval = "30s";
+};
+
 struct Config {
   SourcePostgres source;
   std::optional<SinkPostgres> sink_postgres;
   std::optional<SinkSnowflake> sink_snowflake;
   TablesConfig tables;
   Limits limits;
+  HeartbeatConfig heartbeat;
 
   static std::expected<Config, Error> load(const std::string& path);
 
@@ -62,6 +74,11 @@ struct Config {
 
 // "auto" -> nullopt; otherwise parses "512MiB" / "4GiB" / "1073741824" into bytes.
 std::expected<std::optional<std::uint64_t>, Error> parse_memory_limit(const std::string& text);
+
+// "30s" / "5m" / "2h" / bare seconds. "0" and "off" both mean disabled, which
+// the caller sees as a zero duration. `field` only names the setting in errors.
+std::expected<std::chrono::seconds, Error> parse_duration(const std::string& text,
+                                                          std::string_view field);
 
 bool is_valid_slot_name(const std::string& name);
 

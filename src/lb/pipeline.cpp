@@ -86,6 +86,14 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
   pg::StreamOptions stream_opts;
   stream_opts.slot = cfg.source.slot;
   stream_opts.publication = cfg.source.publication;
+  // Protocol v2 (PG14+): large in-progress transactions arrive as interleaved
+  // per-xid chunks instead of being buffered whole on the publisher. That
+  // bounds the publisher's logical_decoding_work_mem spill and moves the
+  // buffering here, where we control it.
+  if (stream->server_version_num() >= 140000) {
+    stream_opts.proto_version = 2;
+    stream_opts.streaming = true;
+  }
   // Resume from the destination watermark — never from what the slot believes,
   // which can rewind after a publisher crash (DESIGN §8).
   stream_opts.start_lsn = *watermark;
@@ -171,7 +179,9 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
     if (frame->has_value()) {
       counters.frames.add();
       ++stats.frames;
-      const auto msg = pgoutput::parse((*frame)->data);
+      // The parser needs our stream state: inside a stream every data message
+      // carries an xid prefix that is absent outside one.
+      const auto msg = pgoutput::parse((*frame)->data, pivot.in_stream());
       if (!msg) return std::unexpected(msg.error());
 
       auto out = pivot.consume(*msg);

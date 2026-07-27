@@ -115,11 +115,43 @@ struct LogicalMsg {  // pg_logical_emit_message, tag 'M'
   std::span<const std::byte> content;
 };
 
+// --- protocol v2 (PG14+) streamed transactions -----------------------------
+// Large in-progress transactions are sent in interleaved per-xid chunks
+// instead of being buffered whole on the publisher. Every message inside a
+// stream carries its xid, because chunks of different transactions interleave.
+
+struct StreamStartMsg {
+  std::uint32_t xid = 0;
+  bool first_segment = false;
+};
+
+struct StreamStopMsg {};
+
+struct StreamCommitMsg {
+  std::uint32_t xid = 0;
+  std::uint8_t flags = 0;
+  Lsn commit_lsn;
+  Lsn end_lsn;
+  std::int64_t commit_ts_us = 0;
+};
+
+struct StreamAbortMsg {
+  std::uint32_t xid = 0;
+  // May name a SUBtransaction: discarding the whole xid on a subxid abort
+  // corrupts the stream.
+  std::uint32_t sub_xid = 0;
+};
+
 using Msg = std::variant<BeginMsg, CommitMsg, OriginMsg, RelationMsg, TypeMsg, InsertMsg,
-                         UpdateMsg, DeleteMsg, TruncateMsg, LogicalMsg>;
+                         UpdateMsg, DeleteMsg, TruncateMsg, LogicalMsg, StreamStartMsg,
+                         StreamStopMsg, StreamCommitMsg, StreamAbortMsg>;
 
 // Parse one pgoutput message (the payload of an XLogData frame). The frame
 // must stay alive as long as any span-carrying result is used.
-std::expected<Msg, Error> parse(std::span<const std::byte> frame);
+//
+// `in_stream` must be true between a Stream Start and its Stream Stop: inside
+// a stream every data message carries a leading xid that is absent otherwise,
+// so the caller's stream state is required to parse correctly.
+std::expected<Msg, Error> parse(std::span<const std::byte> frame, bool in_stream = false);
 
 }  // namespace lb::pgoutput

@@ -34,6 +34,7 @@ struct StreamOptions {
   int proto_version = 1;          // v0.1 speaks v1; streaming lands in v0.2
   bool binary = false;            // binary=true gated on the type suite (v0.2)
   bool messages = true;           // surface pg_logical_emit_message heartbeats
+  bool streaming = false;         // proto v2+: stream large in-progress txns
   Lsn start_lsn;                  // 0 = resume from the slot's confirmed_flush
   std::chrono::seconds feedback_interval{10};
 };

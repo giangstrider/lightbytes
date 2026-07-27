@@ -83,6 +83,52 @@ std::expected<Pivot::Output, Error> Pivot::consume(const pgoutput::Msg& msg,
     return out;
   }
 
+  // --- protocol v2 streamed transactions -----------------------------------
+
+  if (const auto* start = std::get_if<pgoutput::StreamStartMsg>(&msg)) {
+    in_stream_ = true;
+    stream_xid_ = start->xid;
+    return out;
+  }
+
+  if (std::get_if<pgoutput::StreamStopMsg>(&msg) != nullptr) {
+    in_stream_ = false;
+    return out;
+  }
+
+  if (const auto* sc = std::get_if<pgoutput::StreamCommitMsg>(&msg)) {
+    in_stream_ = false;
+    const auto it = staged_.find(sc->xid);
+    if (it == staged_.end()) return out;  // nothing buffered (e.g. resumed mid-stream)
+    // Only now is the commit LSN known: stamp every buffered row with it, so
+    // streamed and non-streamed transactions are indistinguishable downstream.
+    for (auto& [oid, batch] : it->second) {
+      if (!batch || batch->empty()) continue;
+      batch->stamp_transaction(sc->commit_lsn, sc->commit_ts_us);
+      batch->seal();
+      out.sealed.push_back(BatchPtr(batch.release()));
+    }
+    staged_.erase(it);
+    return out;
+  }
+
+  if (const auto* abort = std::get_if<pgoutput::StreamAbortMsg>(&msg)) {
+    // A Stream Abort may name a SUBtransaction. We do not track subtransaction
+    // boundaries yet, so only a whole-transaction abort (xid == sub_xid) is
+    // safe to act on; a subtransaction abort would need finer bookkeeping than
+    // discarding the xid, and dropping the whole buffer would lose committed
+    // sibling work.
+    if (abort->sub_xid != 0 && abort->sub_xid != abort->xid) {
+      return decode_error(
+          "Stream Abort for subtransaction " + std::to_string(abort->sub_xid) + " of xid " +
+          std::to_string(abort->xid) +
+          " — subtransaction-granular abort is not supported yet; run with streaming=off");
+    }
+    staged_.erase(abort->xid);
+    in_stream_ = false;
+    return out;
+  }
+
   const auto append_change = [&](std::uint32_t rel_oid, Op op,
                                  const pgoutput::TupleData& tuple)
       -> std::expected<void, Error> {
@@ -99,6 +145,19 @@ std::expected<Pivot::Output, Error> Pivot::consume(const pgoutput::Msg& msg,
           ErrorClass::decode,
           "tuple has " + std::to_string(tuple.cells.size()) + " cells, relation " +
               rel->qualified_name() + " has " + std::to_string(rel->columns.size())});
+    }
+    if (in_stream_) {
+      // Buffer per xid: the commit LSN is not known until Stream Commit, and
+      // chunks of other transactions may arrive in between.
+      auto& per_relation = staged_[stream_xid_];
+      auto slot = per_relation.find(rel->oid);
+      if (slot == per_relation.end() || slot->second->epoch() != rel->epoch) {
+        per_relation[rel->oid] = std::make_unique<ColumnBatch>(*rel, next_batch_id_++);
+        slot = per_relation.find(rel->oid);
+      }
+      slot->second->append(op, Lsn{0}, 0, static_cast<std::uint32_t>(slot->second->rows()),
+                           tuple.cells);
+      return {};
     }
     ColumnBatch& batch = open_batch_for(*rel);
     batch.append(op, txn_commit_lsn_, txn_commit_ts_, txn_seq_++, tuple.cells);
@@ -132,6 +191,16 @@ std::expected<Pivot::Output, Error> Pivot::consume(const pgoutput::Msg& msg,
 
   // Origin / Type / logical Message carry no row data for v0.1.
   return out;
+}
+
+std::uint64_t Pivot::staged_rows() const {
+  std::uint64_t total = 0;
+  for (const auto& [xid, per_relation] : staged_) {
+    for (const auto& [oid, batch] : per_relation) {
+      if (batch) total += batch->rows();
+    }
+  }
+  return total;
 }
 
 Pivot::Output Pivot::flush() {

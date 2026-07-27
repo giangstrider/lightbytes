@@ -248,3 +248,129 @@ LB_TEST(relation_cache_tracks_epochs) {
   LB_CHECK(c->columns.size() == 4);
   LB_CHECK(cache.size() == 1);
 }
+
+// --- protocol v2 streamed transactions --------------------------------------
+
+LB_TEST(pivot_streams_large_transaction_and_stamps_at_commit) {
+  lb::Pivot pivot;
+  const auto now = std::chrono::steady_clock::now();
+  LB_CHECK(pivot.consume(users_relation(), now).has_value());
+
+  std::string v = "x";
+  lb::pgoutput::InsertMsg ins;
+  ins.rel_oid = 16384;
+  ins.new_tuple.cells = {text_cell(v), text_cell(v), text_cell(v)};
+
+  // Chunk 1
+  LB_CHECK(pivot.consume(lb::pgoutput::StreamStartMsg{.xid = 77, .first_segment = true}, now)
+               .has_value());
+  LB_CHECK(pivot.in_stream());
+  for (int i = 0; i < 5; ++i) {
+    const auto out = pivot.consume(ins, now);
+    LB_CHECK(out.has_value());
+    if (out) LB_CHECK(out->sealed.empty());  // nothing emitted mid-stream
+  }
+  LB_CHECK(pivot.consume(lb::pgoutput::StreamStopMsg{}, now).has_value());
+  LB_CHECK(!pivot.in_stream());
+  LB_CHECK(pivot.staged_rows() == 5);
+
+  // Chunk 2 for the same xid
+  LB_CHECK(pivot.consume(lb::pgoutput::StreamStartMsg{.xid = 77, .first_segment = false}, now)
+               .has_value());
+  for (int i = 0; i < 3; ++i) LB_CHECK(pivot.consume(ins, now).has_value());
+  LB_CHECK(pivot.consume(lb::pgoutput::StreamStopMsg{}, now).has_value());
+  LB_CHECK(pivot.staged_rows() == 8);
+
+  // Commit: only now is the LSN known, and every buffered row gets it.
+  const auto out = pivot.consume(
+      lb::pgoutput::StreamCommitMsg{
+          .xid = 77, .flags = 0, .commit_lsn = lb::Lsn{0x7000}, .end_lsn = lb::Lsn{0x7001},
+          .commit_ts_us = 4242},
+      now);
+  LB_CHECK(out.has_value());
+  if (!out) return;
+  LB_CHECK(out->sealed.size() == 1);
+  LB_CHECK(pivot.staged_rows() == 0);
+  if (out->sealed.empty()) return;
+  const auto& b = *out->sealed[0];
+  LB_CHECK(b.rows() == 8);
+  LB_CHECK(b.first_lsn().value == 0x7000u);
+  for (std::size_t i = 0; i < b.rows(); ++i) LB_CHECK(b.lsn_at(i).value == 0x7000u);
+}
+
+LB_TEST(pivot_interleaves_streams_by_xid) {
+  lb::Pivot pivot;
+  const auto now = std::chrono::steady_clock::now();
+  LB_CHECK(pivot.consume(users_relation(), now).has_value());
+
+  std::string v = "x";
+  lb::pgoutput::InsertMsg ins;
+  ins.rel_oid = 16384;
+  ins.new_tuple.cells = {text_cell(v), text_cell(v), text_cell(v)};
+
+  // Two in-progress transactions interleaving on the wire.
+  LB_CHECK(pivot.consume(lb::pgoutput::StreamStartMsg{.xid = 100}, now).has_value());
+  LB_CHECK(pivot.consume(ins, now).has_value());
+  LB_CHECK(pivot.consume(lb::pgoutput::StreamStopMsg{}, now).has_value());
+
+  LB_CHECK(pivot.consume(lb::pgoutput::StreamStartMsg{.xid = 200}, now).has_value());
+  LB_CHECK(pivot.consume(ins, now).has_value());
+  LB_CHECK(pivot.consume(ins, now).has_value());
+  LB_CHECK(pivot.consume(lb::pgoutput::StreamStopMsg{}, now).has_value());
+
+  LB_CHECK(pivot.staged_transactions() == 2);
+  LB_CHECK(pivot.staged_rows() == 3);
+
+  // Committing one must not disturb the other.
+  const auto out = pivot.consume(
+      lb::pgoutput::StreamCommitMsg{.xid = 100, .commit_lsn = lb::Lsn{0x8000}}, now);
+  LB_CHECK(out.has_value());
+  if (out) {
+    LB_CHECK(out->sealed.size() == 1);
+    if (!out->sealed.empty()) LB_CHECK(out->sealed[0]->rows() == 1);
+  }
+  LB_CHECK(pivot.staged_transactions() == 1);
+  LB_CHECK(pivot.staged_rows() == 2);
+}
+
+LB_TEST(pivot_abort_discards_only_that_transaction) {
+  lb::Pivot pivot;
+  const auto now = std::chrono::steady_clock::now();
+  LB_CHECK(pivot.consume(users_relation(), now).has_value());
+
+  std::string v = "x";
+  lb::pgoutput::InsertMsg ins;
+  ins.rel_oid = 16384;
+  ins.new_tuple.cells = {text_cell(v), text_cell(v), text_cell(v)};
+
+  LB_CHECK(pivot.consume(lb::pgoutput::StreamStartMsg{.xid = 300}, now).has_value());
+  LB_CHECK(pivot.consume(ins, now).has_value());
+  LB_CHECK(pivot.consume(lb::pgoutput::StreamStopMsg{}, now).has_value());
+  LB_CHECK(pivot.consume(lb::pgoutput::StreamStartMsg{.xid = 400}, now).has_value());
+  LB_CHECK(pivot.consume(ins, now).has_value());
+  LB_CHECK(pivot.consume(lb::pgoutput::StreamStopMsg{}, now).has_value());
+
+  const auto out = pivot.consume(
+      lb::pgoutput::StreamAbortMsg{.xid = 300, .sub_xid = 300}, now);
+  LB_CHECK(out.has_value());
+  if (out) LB_CHECK(out->sealed.empty());  // aborted work is discarded, not emitted
+  LB_CHECK(pivot.staged_transactions() == 1);
+
+  // The surviving transaction still commits normally.
+  const auto out2 = pivot.consume(
+      lb::pgoutput::StreamCommitMsg{.xid = 400, .commit_lsn = lb::Lsn{0x9000}}, now);
+  LB_CHECK(out2.has_value());
+  if (out2) LB_CHECK(out2->sealed.size() == 1);
+}
+
+LB_TEST(pivot_rejects_subtransaction_abort_rather_than_guessing) {
+  lb::Pivot pivot;
+  const auto now = std::chrono::steady_clock::now();
+  LB_CHECK(pivot.consume(users_relation(), now).has_value());
+  LB_CHECK(pivot.consume(lb::pgoutput::StreamStartMsg{.xid = 500}, now).has_value());
+  // Discarding the whole xid here would drop committed sibling work; erroring
+  // is the honest response until subtransaction tracking exists.
+  const auto out = pivot.consume(
+      lb::pgoutput::StreamAbortMsg{.xid = 500, .sub_xid = 501}, now);
+  LB_CHECK(!out.has_value());
+}

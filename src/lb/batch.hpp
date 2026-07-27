@@ -52,6 +52,11 @@ class ColumnBatch {
   bool should_seal(const SealPolicy& policy,
                    std::chrono::steady_clock::time_point now) const;
 
+  // Streamed transactions arrive before their commit LSN is known: chunks are
+  // buffered with a placeholder, then stamped when Stream Commit says where
+  // the transaction landed.
+  void stamp_transaction(Lsn commit_lsn, std::int64_t commit_ts_us);
+
   void seal() { sealed_ = true; }
   bool sealed() const { return sealed_; }
 

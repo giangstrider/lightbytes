@@ -47,6 +47,12 @@ class Pivot {
 
   const RelationCache& relations() const { return relations_; }
   bool in_transaction() const { return in_txn_; }
+
+  // True between Stream Start and Stream Stop — the parser needs this to know
+  // that data messages carry an xid prefix.
+  bool in_stream() const { return in_stream_; }
+  std::size_t staged_transactions() const { return staged_.size(); }
+  std::uint64_t staged_rows() const;
   Lsn current_commit_lsn() const { return txn_commit_lsn_; }
   std::uint64_t batches_sealed() const { return next_batch_id_ - 1; }
 
@@ -60,6 +66,12 @@ class Pivot {
   std::uint64_t next_batch_id_ = 1;
 
   bool in_txn_ = false;
+  bool in_stream_ = false;
+  std::uint32_t stream_xid_ = 0;
+  // Per-xid staging for streamed transactions. Chunks of different xids
+  // interleave on the wire, so everything is keyed by xid; a Stream Abort
+  // discards exactly one transaction's buffer and nothing else.
+  std::map<std::uint32_t, std::map<std::uint32_t, std::unique_ptr<ColumnBatch>>> staged_;
   std::uint32_t txn_xid_ = 0;
   Lsn txn_commit_lsn_;
   std::int64_t txn_commit_ts_ = 0;

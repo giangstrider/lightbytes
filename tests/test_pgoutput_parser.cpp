@@ -220,11 +220,10 @@ LB_TEST(parse_rejects_malformed) {
   bad_del.ch('D').u32(1).ch('N').u16(0);
   LB_CHECK(!lb::pgoutput::parse(bad_del.frame()).has_value());
 
-  // Streamed message: recognized but rejected until v0.2.
-  FrameBuilder streamed;
-  streamed.ch('S').u32(77).u8(1);
-  const auto s = lb::pgoutput::parse(streamed.frame());
-  LB_CHECK(!s.has_value());
+  // Two-phase messages stay unsupported (the slot is created without them).
+  FrameBuilder prepared;
+  prepared.ch('P').u8(0).u64(1).u64(2).i64(3).u32(4).cstr("gid");
+  LB_CHECK(!lb::pgoutput::parse(prepared.frame()).has_value());
 }
 
 LB_TEST(parse_cells_are_views_into_frame) {
@@ -240,5 +239,78 @@ LB_TEST(parse_cells_are_views_into_frame) {
     // The span must point INTO the frame buffer — zero copies.
     LB_CHECK(cell.data.data() >= frame.data());
     LB_CHECK(cell.data.data() + cell.data.size() <= frame.data() + frame.size());
+  }
+}
+
+// --- protocol v2 streamed transactions --------------------------------------
+
+LB_TEST(parse_stream_start_stop_commit_abort) {
+  FrameBuilder start;
+  start.ch('S').u32(77).u8(1);
+  const auto s = lb::pgoutput::parse(start.frame());
+  LB_CHECK(s.has_value());
+  if (s) {
+    const auto* m = std::get_if<lb::pgoutput::StreamStartMsg>(&*s);
+    LB_CHECK(m != nullptr);
+    if (m) {
+      LB_CHECK(m->xid == 77u);
+      LB_CHECK(m->first_segment);
+    }
+  }
+
+  FrameBuilder stop;
+  stop.ch('E');
+  const auto e = lb::pgoutput::parse(stop.frame());
+  LB_CHECK(e.has_value());
+  if (e) LB_CHECK(std::get_if<lb::pgoutput::StreamStopMsg>(&*e) != nullptr);
+
+  FrameBuilder sc;
+  sc.ch('c').u32(77).u8(0).u64(0xABCD).u64(0xABCE).i64(999);
+  const auto c = lb::pgoutput::parse(sc.frame());
+  LB_CHECK(c.has_value());
+  if (c) {
+    const auto* m = std::get_if<lb::pgoutput::StreamCommitMsg>(&*c);
+    LB_CHECK(m != nullptr);
+    if (m) {
+      LB_CHECK(m->xid == 77u);
+      LB_CHECK(m->commit_lsn.value == 0xABCDu);
+      LB_CHECK(m->commit_ts_us == 999);
+    }
+  }
+
+  FrameBuilder ab;
+  ab.ch('A').u32(77).u32(78);
+  const auto a = lb::pgoutput::parse(ab.frame());
+  LB_CHECK(a.has_value());
+  if (a) {
+    const auto* m = std::get_if<lb::pgoutput::StreamAbortMsg>(&*a);
+    LB_CHECK(m != nullptr);
+    if (m) {
+      LB_CHECK(m->xid == 77u);
+      LB_CHECK(m->sub_xid == 78u);
+    }
+  }
+}
+
+LB_TEST(parse_streamed_dml_carries_xid_prefix) {
+  // Inside a stream an Insert is: tag, xid, relOid, 'N', tuple.
+  FrameBuilder f;
+  f.ch('I').u32(999).u32(16384).ch('N').u16(1).cell_text("streamed");
+  const auto msg = lb::pgoutput::parse(f.frame(), /*in_stream=*/true);
+  LB_CHECK(msg.has_value());
+  if (msg) {
+    const auto* ins = std::get_if<lb::pgoutput::InsertMsg>(&*msg);
+    LB_CHECK(ins != nullptr);
+    if (ins) {
+      LB_CHECK(ins->rel_oid == 16384u);
+      LB_CHECK(cell_str(ins->new_tuple.cells[0]) == "streamed");
+    }
+  }
+  // Parsing the same bytes without stream context misreads the xid as the oid,
+  // which is exactly why the caller's state has to be threaded through.
+  const auto wrong = lb::pgoutput::parse(f.frame(), /*in_stream=*/false);
+  if (wrong.has_value()) {
+    const auto* ins = std::get_if<lb::pgoutput::InsertMsg>(&*wrong);
+    if (ins) LB_CHECK(ins->rel_oid != 16384u);
   }
 }

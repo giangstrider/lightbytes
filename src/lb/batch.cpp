@@ -52,6 +52,15 @@ bool ColumnBatch::append(Op op, Lsn commit_lsn, std::int64_t commit_ts_us,
   return true;
 }
 
+void ColumnBatch::stamp_transaction(Lsn commit_lsn, std::int64_t commit_ts_us) {
+  for (std::size_t i = 0; i < rows_; ++i) {
+    lsns_[i] = commit_lsn;
+    commit_ts_[i] = commit_ts_us;
+  }
+  first_lsn_ = commit_lsn;
+  last_lsn_ = commit_lsn;
+}
+
 bool ColumnBatch::should_seal(const SealPolicy& policy,
                               std::chrono::steady_clock::time_point now) const {
   if (rows_ == 0) return false;

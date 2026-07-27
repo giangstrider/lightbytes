@@ -232,6 +232,33 @@ std::expected<Msg, Error> parse_truncate(Reader& r) {
   return m;
 }
 
+std::expected<Msg, Error> parse_stream_start(Reader& r) {
+  StreamStartMsg m;
+  m.xid = r.u32();
+  m.first_segment = r.u8() != 0;
+  if (!r.ok()) return malformed("Stream Start");
+  return m;
+}
+
+std::expected<Msg, Error> parse_stream_commit(Reader& r) {
+  StreamCommitMsg m;
+  m.xid = r.u32();
+  m.flags = r.u8();
+  m.commit_lsn = r.lsn();
+  m.end_lsn = r.lsn();
+  m.commit_ts_us = r.i64();
+  if (!r.ok()) return malformed("Stream Commit");
+  return m;
+}
+
+std::expected<Msg, Error> parse_stream_abort(Reader& r) {
+  StreamAbortMsg m;
+  m.xid = r.u32();
+  m.sub_xid = r.u32();
+  if (!r.ok()) return malformed("Stream Abort");
+  return m;
+}
+
 std::expected<Msg, Error> parse_logical_message(Reader& r) {
   LogicalMsg m;
   m.flags = r.u8();
@@ -247,11 +274,33 @@ std::expected<Msg, Error> parse_logical_message(Reader& r) {
 
 }  // namespace
 
-std::expected<Msg, Error> parse(std::span<const std::byte> frame) {
+std::expected<Msg, Error> parse(std::span<const std::byte> frame, bool in_stream) {
   const auto info = classify(frame);
   if (!info) return std::unexpected(info.error());
 
   Reader r(frame.subspan(1));  // past the tag byte
+
+  // Inside a stream every data message is prefixed with its xid, because
+  // chunks of different in-progress transactions interleave on the wire.
+  if (in_stream) {
+    switch (info->type) {
+      case MsgType::relation:
+      case MsgType::type:
+      case MsgType::insert:
+      case MsgType::update:
+      case MsgType::del:
+      case MsgType::truncate:
+      case MsgType::message: {
+        const auto xid = r.u32();
+        (void)xid;  // the caller tracks the current stream's xid
+        if (!r.ok()) return malformed("streamed message xid prefix");
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
   switch (info->type) {
     case MsgType::begin: return parse_begin(r);
     case MsgType::commit: return parse_commit(r);
@@ -263,11 +312,11 @@ std::expected<Msg, Error> parse(std::span<const std::byte> frame) {
     case MsgType::del: return parse_delete(r);
     case MsgType::truncate: return parse_truncate(r);
     case MsgType::message: return parse_logical_message(r);
-    // Streamed / two-phase messages: recognized by classify, decoded in v0.2.
-    case MsgType::stream_start:
-    case MsgType::stream_stop:
-    case MsgType::stream_commit:
-    case MsgType::stream_abort:
+    case MsgType::stream_start: return parse_stream_start(r);
+    case MsgType::stream_stop: return StreamStopMsg{};
+    case MsgType::stream_commit: return parse_stream_commit(r);
+    case MsgType::stream_abort: return parse_stream_abort(r);
+    // Two-phase decoding stays off in v1 (DESIGN §14).
     case MsgType::begin_prepare:
     case MsgType::prepare:
     case MsgType::commit_prepared:
@@ -275,8 +324,7 @@ std::expected<Msg, Error> parse(std::span<const std::byte> frame) {
     case MsgType::stream_prepare:
       return std::unexpected(Error{
           ErrorClass::decode,
-          "streamed/two-phase pgoutput message not yet supported (v0.2); "
-          "run with streaming=off"});
+          "two-phase pgoutput messages are not supported; create the slot without TWO_PHASE"});
   }
   return std::unexpected(Error{ErrorClass::internal, "unreachable: classified unknown tag"});
 }

@@ -211,6 +211,7 @@ std::expected<void, Error> ReplicationStream::start_replication(const StreamOpti
   sql += ", publication_names '" + quote_literal("\"" + opts.publication + "\"") + "'";
   if (opts.binary && version >= 140000) sql += ", binary 'true'";
   if (opts.messages && version >= 140000) sql += ", messages 'true'";
+  if (opts.streaming && version >= 140000) sql += ", streaming 'on'";
   sql += ")";
 
   PGresult* res = PQexec(conn_, sql.c_str());

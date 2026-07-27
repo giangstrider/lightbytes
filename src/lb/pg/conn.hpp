@@ -61,6 +61,11 @@ class Conn {
 
   int server_version_num() const;
 
+  // Escape hatch for protocol-level work libpq only exposes directly (COPY
+  // FROM STDIN streaming). Ordinary SQL should go through query().
+  pg_conn* raw() const { return conn_; }
+  ErrorClass error_class() const { return error_class_; }
+
  private:
   Conn(pg_conn* conn, ErrorClass error_class) : conn_(conn), error_class_(error_class) {}
 

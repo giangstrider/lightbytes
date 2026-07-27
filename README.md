@@ -41,8 +41,17 @@ lightbytes status --config pipeline.toml        # slot health, watermark, lag
 lightbytes doctor --config pipeline.toml        # findings with remediation, exit code by severity
 ```
 
+## New machine?
+
+[docs/SETUP.md](docs/SETUP.md) has the full path from `git clone` to a running
+replication demo. [docs/STATUS.md](docs/STATUS.md) lists what is verified,
+what is not, and what to do next.
+
 ## Documents
 
+- [CLAUDE.md](CLAUDE.md) — working context: invariants, testing philosophy, protocol gotchas
 - [DESIGN.md](DESIGN.md) — the full v1 architecture (data plane, exactly-once semantics, sinks, roadmap)
+- [docs/SETUP.md](docs/SETUP.md) — build, test, and run on a fresh machine
+- [docs/STATUS.md](docs/STATUS.md) — verified vs unverified, open work, bug log
 - [docs/research/](docs/research/) — research digests, architecture proposals, synthesis
 - [docs/qa/](docs/qa/) — design Q&A log (scaling, fault tolerance, semantics, performance audit)

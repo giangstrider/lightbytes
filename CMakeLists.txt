@@ -53,6 +53,7 @@ add_library(lb_core
   src/lb/relation.cpp
   src/lb/sink/postgres.cpp
   src/lb/snapshot.cpp
+  src/lb/status.cpp
   src/lb/pgoutput/frame.cpp
   src/lb/pgoutput/parser.cpp
 )

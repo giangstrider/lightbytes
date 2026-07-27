@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <expected>
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
@@ -58,6 +59,9 @@ class PostgresSink {
   PostgresSink(pg::Conn conn, std::string pipeline_id, int version)
       : conn_(std::move(conn)), pipeline_id_(std::move(pipeline_id)), server_version_(version) {}
 
+  // Diffs the destination table against the source relation: adds new
+  // columns, records source-dropped ones (kept, never written).
+  std::expected<void, Error> reconcile_columns(const RelationInfo& rel);
   std::expected<void, Error> ensure_staging_table(const RelationInfo& rel);
   std::expected<void, Error> copy_into_staging(const RelationInfo& rel,
                                                const std::vector<const ColumnBatch*>& batches,
@@ -70,6 +74,7 @@ class PostgresSink {
   int server_version_ = 0;
   Lsn watermark_;
   std::map<std::uint32_t, std::uint32_t> staged_epoch_;  // oid -> epoch of staging DDL
+  std::map<std::uint32_t, std::set<std::string>> dropped_columns_;
 };
 
 // Escapes one value for COPY ... FROM STDIN (text format).

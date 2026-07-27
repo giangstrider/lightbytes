@@ -2,6 +2,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <expected>
 #include <string>
 
 #include "lb/check.hpp"
@@ -9,6 +10,7 @@
 #include "lb/error.hpp"
 #include "lb/pipeline.hpp"
 #include "lb/snapshot.hpp"
+#include "lb/status.hpp"
 #include "lb/version.hpp"
 
 namespace {
@@ -138,6 +140,76 @@ int cmd_run(const Args& args) {
   return 0;
 }
 
+std::expected<lb::Config, int> load_config(const Args& args) {
+  auto cfg = lb::Config::load(args.config_path);
+  if (!cfg) {
+    std::fprintf(stderr, "config: %s\n", cfg.error().message.c_str());
+    return std::unexpected(lb::exit_code(cfg.error().cls));
+  }
+  if (auto ok = cfg->validate(); !ok) {
+    std::fprintf(stderr, "config: %s\n", ok.error().message.c_str());
+    return std::unexpected(lb::exit_code(ok.error().cls));
+  }
+  return *cfg;
+}
+
+int cmd_status(const Args& args) {
+  auto cfg = load_config(args);
+  if (!cfg) return cfg.error();
+  auto st = lb::read_status(*cfg);
+  if (!st) {
+    std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(st.error().cls)).c_str(),
+                 st.error().message.c_str());
+    return lb::exit_code(st.error().cls);
+  }
+  std::printf("pipeline           %s\n", cfg->source.slot.c_str());
+  std::printf("slot               %s%s%s\n",
+              st->slot_exists ? "present" : "MISSING",
+              st->slot_exists ? (st->slot_active ? ", active" : ", idle") : "",
+              st->wal_status.empty() ? "" : (", wal_status=" + st->wal_status).c_str());
+  if (!st->invalidation_reason.empty()) {
+    std::printf("invalidated        %s\n", st->invalidation_reason.c_str());
+  }
+  std::printf("published tables   %zu\n", st->published_tables);
+  std::printf("source WAL end     %s\n", st->current_wal_end.to_string().c_str());
+  std::printf("slot restart_lsn   %s (retaining %s)\n", st->restart_lsn.to_string().c_str(),
+              lb::human_bytes(st->retained_wal_bytes).c_str());
+  std::printf("confirmed_flush    %s\n", st->confirmed_flush_lsn.to_string().c_str());
+  std::printf("sink               %s\n", st->sink_reachable ? "reachable" : "UNREACHABLE");
+  std::printf("sink watermark     %s\n", st->sink_watermark.to_string().c_str());
+  std::printf("lag                %s\n", lb::human_bytes(st->lag_bytes).c_str());
+  if (st->snapshot_partitions_done > 0) {
+    std::printf("snapshot           %llu partition(s) complete\n",
+                static_cast<unsigned long long>(st->snapshot_partitions_done));
+  }
+  return 0;
+}
+
+int cmd_doctor(const Args& args) {
+  auto cfg = load_config(args);
+  if (!cfg) return cfg.error();
+  auto st = lb::read_status(*cfg);
+  if (!st) {
+    std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(st.error().cls)).c_str(),
+                 st.error().message.c_str());
+    return lb::exit_code(st.error().cls);
+  }
+  const auto findings = lb::diagnose(*st);
+  int worst = 0;
+  for (const auto& f : findings) {
+    const char* tag = f.severity == lb::Severity::critical  ? "CRITICAL"
+                      : f.severity == lb::Severity::warning ? "WARNING "
+                                                            : "OK      ";
+    std::printf("\n[%s] %s\n", tag, f.title.c_str());
+    if (!f.detail.empty()) std::printf("         %s\n", f.detail.c_str());
+    if (!f.remediation.empty()) std::printf("   fix:  %s\n", f.remediation.c_str());
+    if (f.severity == lb::Severity::critical) worst = 2;
+    else if (f.severity == lb::Severity::warning && worst < 1) worst = 1;
+  }
+  std::printf("\n");
+  return worst == 2 ? lb::exit_code(lb::ErrorClass::slot) : 0;
+}
+
 int cmd_check(const Args& args) {
   std::printf("lightbytes check — config: %s\n\n", args.config_path.c_str());
 
@@ -187,8 +259,13 @@ int main(int argc, char** argv) {
   if (args.command == "snapshot") {
     return cmd_snapshot(args);
   }
-  if (args.command == "setup-source" ||
-      args.command == "status" || args.command == "doctor" || args.command == "cutover") {
+  if (args.command == "status") {
+    return cmd_status(args);
+  }
+  if (args.command == "doctor") {
+    return cmd_doctor(args);
+  }
+  if (args.command == "setup-source" || args.command == "cutover") {
     std::fprintf(stderr, "lightbytes %s: not implemented yet (M0 harness)\n",
                  args.command.c_str());
     return lb::exit_code(lb::ErrorClass::internal);

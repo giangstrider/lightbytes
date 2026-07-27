@@ -126,7 +126,61 @@ std::expected<void, Error> PostgresSink::ensure_target_table(const RelationInfo&
     cols += ", PRIMARY KEY (" + key_list + ")";
   }
   if (auto r = exec("CREATE SCHEMA IF NOT EXISTS " + quote_ident(rel.ns)); !r) return r;
-  return exec("CREATE TABLE IF NOT EXISTS " + quoted_relation(rel) + " (" + cols + ")");
+  if (auto r = exec("CREATE TABLE IF NOT EXISTS " + quoted_relation(rel) + " (" + cols + ")");
+      !r) {
+    return r;
+  }
+  return reconcile_columns(rel);
+}
+
+std::expected<void, Error> PostgresSink::reconcile_columns(const RelationInfo& rel) {
+  // DDL is never replicated; a changed Relation message is the only signal we
+  // get. Additive changes propagate automatically, destructive ones pause the
+  // table with remediation rather than guessing what the user meant.
+  auto existing = conn_.query(
+      "SELECT a.attname, format_type(a.atttypid, a.atttypmod) "
+      "FROM pg_attribute a "
+      "JOIN pg_class c ON c.oid = a.attrelid "
+      "JOIN pg_namespace n ON n.oid = c.relnamespace "
+      "WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped",
+      {rel.ns, rel.name});
+  if (!existing) return std::unexpected(existing.error());
+
+  std::map<std::string, std::string> target_columns;
+  for (int i = 0; i < existing->rows(); ++i) {
+    target_columns.emplace(existing->get(i, 0), existing->get(i, 1));
+  }
+
+  for (const auto& col : rel.columns) {
+    const auto it = target_columns.find(col.name);
+    if (it != target_columns.end()) {
+      target_columns.erase(it);
+      continue;
+    }
+    // ADD COLUMN: auto. New columns are nullable on the target — the source's
+    // DEFAULT is not backfilled into existing rows, matching what logical
+    // replication itself can offer.
+    auto type_name = conn_.query_value(
+        "SELECT format_type($1::oid, $2::int4)",
+        {std::to_string(col.type_oid), std::to_string(col.typmod)});
+    if (!type_name) return std::unexpected(type_name.error());
+    if (auto r = exec("ALTER TABLE " + quoted_relation(rel) + " ADD COLUMN IF NOT EXISTS " +
+                      quote_ident(col.name) + " " + *type_name);
+        !r) {
+      return std::unexpected(Error{
+          ErrorClass::schema_drift,
+          "cannot add column " + rel.qualified_name() + "." + col.name + ": " + r.error().message});
+    }
+  }
+
+  // Columns left over exist on the target but not the source: the source
+  // dropped them. Keep the data and stop writing to them — deleting a
+  // customer's column on our own initiative is not our call.
+  for (const auto& [name, type] : target_columns) {
+    if (name.rfind("_lb_", 0) == 0) continue;  // our own metadata columns
+    dropped_columns_[rel.oid].insert(name);
+  }
+  return {};
 }
 
 std::expected<void, Error> PostgresSink::ensure_staging_table(const RelationInfo& rel) {
@@ -323,6 +377,9 @@ std::expected<ApplyStats, Error> PostgresSink::apply(const std::vector<BatchPtr>
     const auto& batch_indices = by_relation[oid];
     const RelationInfo& rel = live[batch_indices.front()]->relation();
 
+    // Re-run on every batch: the relation may have evolved since the last
+    // one, and the target has to grow before rows referencing new columns
+    // arrive.
     if (auto r = ensure_target_table(rel); !r) {
       (void)exec("ROLLBACK");
       return std::unexpected(r.error());

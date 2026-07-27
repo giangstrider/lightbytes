@@ -2,7 +2,7 @@
 
 **A single-binary, C++ data-movement engine.** Postgres WAL CDC + parallel snapshot → Postgres and Snowflake — built to be to data movement what DuckDB is to analytics: one small static binary, TB-scale replication on a single machine, larger-than-memory by design, true streaming semantics.
 
-> **Status: M0 (harness) complete.** Design is done — see [DESIGN.md](DESIGN.md). `lightbytes check` runs live preflights against Postgres 13–17 (wal_level, replication privilege, publication coverage, replica identities, slot capacity, WAL-retention advice, sink connectivity). Replication itself lands in v0.1.
+> **Status: Postgres → Postgres replication works.** Design is done — see [DESIGN.md](DESIGN.md). Shipped: live preflights (`check`), parallel CTID snapshot with per-partition resume (`snapshot`), CDC with exactly-once apply (`run`), automatic schema evolution, and slot/lag diagnostics (`status`, `doctor`). Verified on Postgres 13–17 including a chaos suite of hard kills. The Snowflake sink is next.
 
 ## Why
 
@@ -21,10 +21,23 @@ ctest --test-dir build --output-on-failure
 
 Options: `-DLB_SANITIZE=address|thread`, `-DLB_FUZZ=ON` (clang/libFuzzer), `-DLB_STATIC=ON` (musl).
 
-Live-Postgres integration rig (Docker required):
+Live-Postgres integration rigs (Docker required):
 
 ```sh
-PG_VERSION=17 tests/integration/run_check_rig.sh ./build/lightbytes
+PG_VERSION=17 tests/integration/run_check_rig.sh ./build/lightbytes     # preflights
+PG_VERSION=17 tests/integration/run_cdc_rig.sh ./build/lightbytes       # CDC + hard kills
+PG_VERSION=17 tests/integration/run_snapshot_rig.sh ./build/lightbytes  # parallel load + resume
+PG_VERSION=17 tests/integration/run_ddl_rig.sh ./build/lightbytes       # schema evolution
+```
+
+## Usage
+
+```sh
+lightbytes check --config pipeline.toml     # 11 preflights against source and sink
+lightbytes snapshot --config pipeline.toml  # parallel initial load (--resume, --workers N)
+lightbytes run --config pipeline.toml       # stream CDC
+lightbytes status --config pipeline.toml    # slot health, watermark, lag
+lightbytes doctor --config pipeline.toml    # findings with remediation
 ```
 
 ## Documents

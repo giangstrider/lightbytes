@@ -35,12 +35,32 @@ Each of these has been run and observed passing, not merely written.
    regressions are unlikely — but unproven. **Re-run them first on the new
    machine.**
 
-3. **`run_snapshot_rig.sh` has never passed on PG13.** Its one attempt died on
-   a Docker outage, not on code. PG13 CDC and DDL do pass.
+3. ~~`run_snapshot_rig.sh` has never passed on PG13.~~ **Resolved** — CI's
+   `live-check` job runs all four rigs on PG 13/14/15/16/17 and passes.
 
-Both (2) and (3) were blocked by the same thing: the development machine ran
-out of disk (4 GB free against a 15 GB Docker VM image), so Docker could not
-start. CI on GitHub runners is unaffected and covers the full PG 13–17 matrix.
+Gaps (2) and (3) are now closed by CI. Gap 1 remains and needs an account.
+
+### Two CI jobs are parked (`workflow_dispatch` only)
+
+Neither is a coverage hole; both are toolchain problems, and both are
+documented in `.github/workflows/ci.yml` where the work would happen:
+
+- **`static-musl`** — Alpine ships `libpq.so` with no `libpq.a`, so `-static`
+  fails outright. A genuinely static binary needs libpq, OpenSSL, curl and
+  zstd built from source. **Note this means the "single static binary" claim
+  in the README and DESIGN is aspirational today** — the binary links
+  dynamically. Worth an early milestone, since it is a headline property.
+- **`fuzz`** — clang-18 on the runner cannot see `std::expected`; the
+  libstdc++ it picks declares the class only under `#if __cplusplus >
+  202002L` and that guard is not satisfied. Pointing at gcc-14 with
+  `--gcc-install-dir` did not help; libc++ compiles but will not link,
+  because libFuzzer's prebuilt runtime is built against libstdc++. The target
+  builds and runs locally under Apple Clang, and the parser is covered by
+  unit tests (six malformed-frame cases) plus the rigs. A newer clang (19/20
+  from the LLVM apt repo) is the likely fix. The job retains a correct
+  diagnostic step — an earlier one only checked that `<expected>` *parses*,
+  which passes even when the class is undeclared, and that false signal cost
+  two wrong fixes.
 
 ## Next work, in the order I'd take it
 

@@ -24,6 +24,7 @@ Each of these has been run and observed passing, not merely written.
 | Parquet writer | pyarrow reads the files back — NULLs, UTF-8, zstd, and the CDC metadata columns with the unchanged-mask. |
 | JWT (RS256) | pyjwt validates the signature and reads back the exact claims. |
 | SigV4 | Matches AWS's published `get-vanilla` canonical request, string-to-sign, and signature. |
+| Single fully static binary | `-DLB_STATIC=ON` in Alpine 3.20 produces a **6.0 MB** binary that `ldd` reports as not dynamic at all, against a < 50 MB target. Verified beyond `--version`: the 92 unit tests run from it, and the check, CDC (3 hard kills), heartbeat and invalidation rigs all pass **against the static binary itself** — a fully static musl binary runs on glibc hosts, so the artifact that ships is the one tested. It also passes live preflights from a `busybox` image containing no libpq, OpenSSL or curl at all. |
 | Snowflake SQL/naming | Unit-tested: journal DDL, deterministic stage file names, COPY INTO, QUALIFY-dedupe MERGE. |
 
 ## Not verified — read before trusting
@@ -67,16 +68,12 @@ Each of these has been run and observed passing, not merely written.
 Gaps (2) and (3) above are closed by CI. Gap 1 needs an account; gap 5 needs the
 CI matrix, which covers the three versions this machine has not run.
 
-### Two CI jobs are parked (`workflow_dispatch` only)
+### One CI job is parked (`workflow_dispatch` only)
 
-Neither is a coverage hole; both are toolchain problems, and both are
-documented in `.github/workflows/ci.yml` where the work would happen:
+`static-musl` used to be here too, on a misdiagnosis — see the bug table. It now
+runs on every PR. What remains is a toolchain problem, documented in
+`.github/workflows/ci.yml` where the work would happen:
 
-- **`static-musl`** — Alpine ships `libpq.so` with no `libpq.a`, so `-static`
-  fails outright. A genuinely static binary needs libpq, OpenSSL, curl and
-  zstd built from source. **Note this means the "single static binary" claim
-  in the README and DESIGN is aspirational today** — the binary links
-  dynamically. Worth an early milestone, since it is a headline property.
 - **`fuzz`** — clang-18 on the runner cannot see `std::expected`; the
   libstdc++ it picks declares the class only under `#if __cplusplus >
   202002L` and that guard is not satisfied. Pointing at gcc-14 with
@@ -96,8 +93,9 @@ recovery all shipped and rig-verified. What is next:
 
 1. **A Snowflake rig**, once an account exists. Highest-value single item —
    it converts the largest block of unverified code into verified code.
-2. **Vendor libpq/OpenSSL/curl/zstd** so `-static` works and the
-   single-binary claim becomes true. Un-parks `static-musl`.
+2. **Un-park the `fuzz` job** — the last parked one. A newer clang (19/20 from
+   the LLVM apt repo) is the likely fix; the runner's clang-18 cannot see
+   `std::expected`.
 3. **Recovery hardening the rigs point at.** Two things the invalidation work
    left standing: recovery rebuilds tables one at a time (fine for the sizes it
    is reached for, slow for a large database — the snapshot's worker pool is the
@@ -124,6 +122,8 @@ from writing a rig — never from unit tests, which is the argument for the rigs
 | Snapshot ledger on a separate connection from the COPY | Dual write — a kill in the gap re-copied the partition, duplicating rows | snapshot rig |
 | Snapshot target DDL omitted the primary key | Nothing structurally prevented the duplication above | snapshot rig |
 | Snapshot partitions re-planned from `pg_class` stats | Autovacuum moves those stats; resume produced different ranges than recorded, re-copying completed work | snapshot rig (after being made non-vacuous) |
+| `static-musl` was parked on a misdiagnosis | The note said Alpine ships `libpq.so` with no `libpq.a`, so a static binary needed libpq, OpenSSL, curl and zstd **built from source** — and on that basis the headline "single static binary" claim was written off as aspirational for a whole milestone. Alpine ships `libpq.a`, and every other dependency has a static archive too (`libz.a` merely lives in `/lib`). CMake was finding the `.so` first, and one `.so` in the link line makes `-static` fail. The fix is three `set()` calls and pkg-config for the transitive closure; nothing needed vendoring | running the build and reading the actual linker error, instead of the note about it |
+| Heartbeat preflight hardcoded a function signature | `has_function_privilege(..., 'pg_logical_emit_message(boolean,text,text)', ...)` — PG17 added a fourth `flush` parameter, so that exact signature does not resolve there and the call raises. The preflight only *warns*, so it shipped quoting a raw server error as its detail instead of checking anything | running the static binary's live preflights; the check rig now fails on any preflight whose detail contains `ERROR:` |
 | `status` and `doctor` queried `invalidation_reason` on PG16 | The column is **PG17**; PG16 has `conflicting`. Asking for a column the server lacks errors rather than degrading, so **both commands failed outright on PG16** — every invocation, not an edge case. CI had run PG16 since M0 and never noticed, because no rig ran `status` or `doctor` | reading the version gate while writing recovery, then confirmed against a live PG16 — now covered by the invalidation rig on all five versions |
 | Table swap renamed the table but not its indexes | `RENAME TO` leaves index names alone and `SET SCHEMA` drags them along, so the shadow's `rs_<oid>_pkey` ended up on the operator's table and the old `<table>_pkey` moved into the `lightbytes` schema — the **second** resync of a table then failed outright on the duplicate index name | resync rig (step 8 exists to run resync twice) |
 

@@ -19,7 +19,7 @@ ctest --test-dir build --output-on-failure
 ./build/lightbytes check --offline --config config/lightbytes.example.toml
 ```
 
-Options: `-DLB_SANITIZE=address|thread`, `-DLB_FUZZ=ON` (clang/libFuzzer), `-DLB_STATIC=ON` (musl).
+Options: `-DLB_SANITIZE=address|thread`, `-DLB_FUZZ=ON` (clang/libFuzzer), `-DLB_STATIC=ON` (musl — a ~6 MB binary with no shared-library dependencies; CI runs the rigs against it).
 
 Live-Postgres integration rigs (Docker required):
 

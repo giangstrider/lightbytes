@@ -27,6 +27,16 @@ endif()
 
 option(LB_STATIC "Fully static link (musl targets)" OFF)
 if(LB_STATIC)
+  # This has to be decided before any find_package: they cache whichever library
+  # file they find first, and one .so anywhere in the link line makes -static fail
+  # outright with "attempted static link of dynamic object".
+  #
+  # That error was long read as Alpine not shipping libpq.a. It does — and so does
+  # every other dependency, libz.a merely living in /lib rather than /usr/lib.
+  # Nothing needs vendoring; CMake was simply preferring the shared library.
+  set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
+  set(OPENSSL_USE_STATIC_LIBS ON)
+  set(CURL_USE_STATIC_LIBS ON)
   add_link_options(-static)
 endif()
 
@@ -77,6 +87,20 @@ target_include_directories(lb_core PUBLIC src)
 target_link_libraries(lb_core PUBLIC tomlplusplus::tomlplusplus PostgreSQL::PostgreSQL ${ZSTD_LIB} OpenSSL::Crypto CURL::libcurl)
 if(ZSTD_INCLUDE)
   target_include_directories(lb_core PUBLIC ${ZSTD_INCLUDE})
+endif()
+
+if(LB_STATIC)
+  # A static archive carries no record of what it needs, so the transitive closure
+  # has to come from somewhere. pkg-config knows it exactly: libpq wants pgcommon,
+  # pgport and OpenSSL; libcurl on Alpine drags in brotli, nghttp2, c-ares, psl,
+  # idn2 and unistring. Hand-listing those is how this breaks the next time a
+  # distro rebuilds its curl with a different feature set.
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(LB_PQ REQUIRED libpq)
+  pkg_check_modules(LB_CURL REQUIRED libcurl)
+  # Appended after the archives above, which is the order a static link needs:
+  # dependencies follow the objects that reference them.
+  target_link_libraries(lb_core PUBLIC ${LB_PQ_STATIC_LDFLAGS} ${LB_CURL_STATIC_LDFLAGS})
 endif()
 
 add_executable(lightbytes src/main.cpp)

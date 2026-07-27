@@ -143,29 +143,40 @@ jobs:
         run: ./build/fuzz_pgoutput -runs=50000 -max_len=4096
 
   static-musl:
-    # The intended release shape (DESIGN.md §13), blocked on vendoring:
-    # Alpine ships libpq.so but no libpq.a, so a fully static binary needs
-    # libpq/OpenSSL/curl/zstd built from source. Runs on demand rather than
-    # reporting a known-pending failure on every PR.
-    if: github.event_name == 'workflow_dispatch'
-    continue-on-error: true
+    # The release shape (DESIGN §13): one binary with no shared-library
+    # dependencies at all. Runs on every PR — it used to be parked on a
+    # misdiagnosis ("Alpine ships libpq.so with no libpq.a"). Alpine ships
+    # libpq.a, and every other dependency has a static archive too; CMake was
+    # simply finding the .so first, and a single .so in the link line makes
+    # -static fail. Nothing needs vendoring.
     runs-on: ubuntu-latest
-    container: alpine:3.20
     steps:
       - uses: actions/checkout@v4
-      - name: Install toolchain
-        run: >
-          apk add --no-cache build-base cmake git linux-headers
-          libpq-dev postgresql16-dev openssl-dev openssl-libs-static zlib-static
-          curl-dev curl-static zstd-dev zstd-static nghttp2-static brotli-static
-          c-ares-static libidn2-static libunistring-static libpsl-static
-      - name: Configure & build static
+      - name: Build fully static in Alpine (musl)
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DLB_STATIC=ON
-          cmake --build build -j
-      - name: Verify static + smoke test
+          docker run --rm -v "$PWD":/src -w /src alpine:3.20 sh -c '
+            apk add --no-cache build-base cmake git pkgconf linux-headers \
+              libpq-dev postgresql16-dev openssl-dev openssl-libs-static zlib-static \
+              curl-dev curl-static zstd-dev zstd-static nghttp2-static brotli-static \
+              c-ares-static libidn2-static libunistring-static libpsl-static
+            cmake -B build-static -DCMAKE_BUILD_TYPE=Release -DLB_STATIC=ON
+            cmake --build build-static -j
+            ./build-static/lightbytes_tests
+            strip build-static/lightbytes
+          '
+      - name: Verify it really is static
         run: |
-          file build/lightbytes || true
-          (ldd build/lightbytes && exit 1) || echo "statically linked"
-          ./build/lightbytes version
-          ./build/lightbytes check --offline --config config/lightbytes.example.toml
+          file build-static/lightbytes
+          (ldd build-static/lightbytes && exit 1) || echo "statically linked"
+          ls -l build-static/lightbytes
+          ./build-static/lightbytes version
+          ./build-static/lightbytes check --offline --config config/lightbytes.example.toml
+      - name: Rigs against the shipping artifact (postgres:17)
+        # A fully static musl binary runs anywhere, including this glibc runner —
+        # so the binary that ships gets tested, not just a dynamic stand-in.
+        run: |
+          for i in 1 2 3; do docker pull postgres:17 && break; sleep 10; done
+          PG_VERSION=17 tests/integration/run_check_rig.sh ./build-static/lightbytes
+          PG_VERSION=17 RESTARTS=3 tests/integration/run_cdc_rig.sh ./build-static/lightbytes
+          PG_VERSION=17 tests/integration/run_heartbeat_rig.sh ./build-static/lightbytes
+          PG_VERSION=17 tests/integration/run_invalidation_rig.sh ./build-static/lightbytes

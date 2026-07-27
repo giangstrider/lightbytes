@@ -64,7 +64,19 @@ exclude = ["public.audit_log"]
 TOML
 
 say "1) check passes against a healthy source"
-"${LIGHTBYTES_BIN}" check --config "${CONFIG}"
+out=$("${LIGHTBYTES_BIN}" check --config "${CONFIG}")
+echo "${out}"
+# A preflight whose detail quotes a raw server error is a bug in the preflight,
+# not a finding about the source — and because most preflights only warn, it
+# passes unnoticed. The heartbeat check shipped exactly like that on PG17, where
+# pg_logical_emit_message grew a fourth argument and a hardcoded signature no
+# longer resolved.
+if echo "${out}" | grep -q "ERROR:"; then
+  echo "a preflight leaked a raw server error:"
+  echo "${out}" | grep "ERROR:"
+  exit 1
+fi
+echo "   no preflight leaked a server error"
 
 say "2) check fails (exit 12) when a published table loses its replica identity"
 docker exec -i "${CONTAINER}" psql -U lb -d app -v ON_ERROR_STOP=1 <<'SQL'

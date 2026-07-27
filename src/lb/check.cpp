@@ -211,10 +211,17 @@ void check_heartbeat(const pg::Conn& conn, const Config& cfg, std::vector<CheckR
   // having been run. This asks the two questions that make the heartbeat
   // disable itself at runtime, so the operator learns about it here instead of
   // from WAL retention later.
+  //
+  // Looked up by name rather than by signature on purpose. PG17 added a fourth
+  // `flush` parameter, so has_function_privilege() with a hardcoded
+  // '(boolean,text,text)' finds no such function and raises — which surfaced as
+  // a preflight warning quoting a raw server error.
   const auto res = conn.query(
       "SELECT pg_is_in_recovery()::text, "
-      "       has_function_privilege(current_user, "
-      "         'pg_logical_emit_message(boolean,text,text)', 'execute')::text");
+      "       coalesce((SELECT bool_or(has_function_privilege(current_user, p.oid, 'execute')) "
+      "                 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+      "                 WHERE n.nspname = 'pg_catalog' "
+      "                   AND p.proname = 'pg_logical_emit_message'), false)::text");
   if (!res || res->rows() < 1) {
     add(out, CheckStatus::warn, "heartbeat can write to the source",
         res ? "could not determine" : res.error().message);

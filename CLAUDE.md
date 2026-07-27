@@ -44,6 +44,15 @@ ctest --test-dir build --output-on-failure
 
 Options: `-DLB_SANITIZE=address|thread`, `-DLB_FUZZ=ON`, `-DLB_STATIC=ON`.
 
+`-DLB_STATIC=ON` needs musl (Alpine); it produces a ~6 MB binary with no shared
+library dependencies. Nothing is vendored — every dependency has a static archive
+in Alpine. CI builds it in a container and then runs rigs against it on the
+runner, because a fully static musl binary runs on glibc hosts too:
+
+```sh
+docker run --rm -v "$PWD":/src -w /src alpine:3.20 sh -c '...; cmake -B build-static -DLB_STATIC=ON; cmake --build build-static -j'
+```
+
 Optional verification venv (enables the pyarrow/pyjwt cross-checks — tests
 *skip*, not fail, without it):
 
@@ -140,6 +149,19 @@ that the kill actually interrupted something.
   `in_transaction()` is false. Anything that reports a flush position (idle
   advance, watermark persistence) must check `Pivot::buffered_rows()` too, or the
   slot can advance past rows that exist only in memory.
+- **`-static` needs `CMAKE_FIND_LIBRARY_SUFFIXES ".a"` set before any
+  `find_package`.** They cache whichever file they find first, and a single `.so`
+  in the link line fails the whole link with "attempted static link of dynamic
+  object". That error was read for a whole milestone as "Alpine has no libpq.a"
+  — it has one. Static archives also carry no dependency information, so the
+  transitive closure comes from `pkg_check_modules`' `_STATIC_LDFLAGS`, not a
+  hand-written list.
+- **Built-in function signatures change between versions.** PG17 added a fourth
+  `flush` parameter to `pg_logical_emit_message`, so
+  `has_function_privilege(..., 'pg_logical_emit_message(boolean,text,text)', ...)`
+  raises there rather than returning false. Look functions up by name in
+  `pg_proc`. A preflight that only warns will happily ship a raw server error as
+  its detail, which is why the check rig now fails on `ERROR:` in any detail.
 - **`pg_replication_slots`' invalidation column moved, and asking for the wrong
   one errors rather than degrading.** `invalidation_reason` is **PG17**; PG16 has
   `conflicting`; PG13–15 have neither and say only `wal_status = 'lost'`. This

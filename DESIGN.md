@@ -306,7 +306,7 @@ memory = "auto"               # 70% cgroup | min(4GiB, 25% RAM); drain may borro
 
 | Concern | Choice | Why |
 |---|---|---|
-| Language / build | C++23, CMake, static musl builds (x86_64 + aarch64) + macOS dev | single binary, instant startup |
+| Language / build | C++23, CMake, static musl builds (x86_64 + aarch64) + macOS dev | single binary, instant startup. **Shipped: 6.0 MB fully static, against the < 50 MB target** — nothing vendored, since every dependency has a static archive on Alpine; CI runs rigs against the static artifact rather than a dynamic stand-in |
 | SIMD | google/highway (`HWY_DYNAMIC_DISPATCH`) | one vector-length-agnostic codebase → SSE2…AVX-512, NEON, SVE, RVV; production-proven (Chromium, JPEG XL, NumPy) |
 | UTF-8 validation | simdutf | ~13 GB/s validation, < 1 instruction/byte |
 | Float/int parse | fast_float + SWAR int parser | ~1 GB/s floats (Eisel–Lemire); multiple GB/s ints |

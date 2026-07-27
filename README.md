@@ -29,6 +29,7 @@ PG_VERSION=17 tests/integration/run_cdc_rig.sh ./build/lightbytes       # CDC + 
 PG_VERSION=17 tests/integration/run_snapshot_rig.sh ./build/lightbytes  # parallel load + resume
 PG_VERSION=17 tests/integration/run_ddl_rig.sh ./build/lightbytes       # schema evolution
 PG_VERSION=17 tests/integration/run_heartbeat_rig.sh ./build/lightbytes # idle slot hygiene
+PG_VERSION=17 tests/integration/run_resync_rig.sh ./build/lightbytes    # live table swap
 ```
 
 ## Usage
@@ -38,6 +39,7 @@ lightbytes check --config pipeline.toml         # 12 preflights against source a
 lightbytes setup-source --config pipeline.toml  # create/reconcile publication (--dry-run)
 lightbytes snapshot --config pipeline.toml      # parallel initial load (--resume, --workers N)
 lightbytes run --config pipeline.toml           # stream CDC; /metrics on 127.0.0.1:7644
+lightbytes resync --config pipeline.toml --table public.orders   # rebuild one table, swap it in live
 lightbytes status --config pipeline.toml        # slot health, watermark, lag
 lightbytes doctor --config pipeline.toml        # findings with remediation, exit code by severity
 ```

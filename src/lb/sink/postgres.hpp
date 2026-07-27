@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <expected>
 #include <map>
+#include <optional>
 #include <set>
 #include <memory>
 #include <string>
@@ -20,6 +21,19 @@ struct ApplyStats {
   std::size_t rows_in = 0;      // rows received
   std::size_t rows_applied = 0; // rows after per-PK dedup
   Lsn watermark;
+};
+
+// Resync mode (DESIGN §7, §11): apply exactly one source relation into a
+// differently named destination table, and ignore the rest of the stream.
+//
+// This is what carries a shadow table from the resync snapshot's consistent
+// point up to the live pipeline's position, so the swap can be a rename instead
+// of a stop-the-world. The live pipeline owns every other relation and keeps
+// applying to the real tables throughout.
+struct RelationRedirect {
+  std::string source_qualified;  // "public.orders" — the only relation applied
+  std::string dst_ns;
+  std::string dst_name;
 };
 
 // Postgres apply sink (DESIGN §9).
@@ -67,12 +81,23 @@ class PostgresSink {
   // column names and built-in types.
   std::expected<void, Error> ensure_target_table(const RelationInfo& rel);
 
+  // Switches this sink into resync mode. Set before the first apply.
+  void set_redirect(RelationRedirect redirect) { redirect_ = std::move(redirect); }
+
   int server_version_num() const { return server_version_; }
   bool uses_merge() const { return server_version_ >= 150000; }
 
  private:
   PostgresSink(pg::Conn conn, std::string pipeline_id, int version)
       : conn_(std::move(conn)), pipeline_id_(std::move(pipeline_id)), server_version_(version) {}
+
+  // Where a source relation's rows land, and whether they land at all. Without a
+  // redirect both are the identity: the destination mirrors the source's names.
+  bool applies(const RelationInfo& rel) const;
+  std::string target_ns(const RelationInfo& rel) const;
+  std::string target_name(const RelationInfo& rel) const;
+  std::string target_relation(const RelationInfo& rel) const;  // quoted "ns"."name"
+  std::string staging_name(const RelationInfo& rel) const;
 
   // Diffs the destination table against the source relation: adds new
   // columns, records source-dropped ones (kept, never written).
@@ -86,6 +111,7 @@ class PostgresSink {
 
   pg::Conn conn_;
   std::string pipeline_id_;
+  std::optional<RelationRedirect> redirect_;
   int server_version_ = 0;
   Lsn watermark_;
   std::map<std::uint32_t, std::uint32_t> staged_epoch_;  // oid -> epoch of staging DDL

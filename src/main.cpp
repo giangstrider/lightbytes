@@ -9,6 +9,7 @@
 #include "lb/config.hpp"
 #include "lb/error.hpp"
 #include "lb/pipeline.hpp"
+#include "lb/resync.hpp"
 #include "lb/snapshot.hpp"
 #include "lb/setup_source.hpp"
 #include "lb/status.hpp"
@@ -32,6 +33,7 @@ void print_usage() {
       "  setup-source  create/reconcile publication (column lists, row filters)\n"
       "  snapshot      run the parallel initial snapshot (--resume supported)\n"
       "  run           start CDC replication (runs snapshot first if needed)\n"
+      "  resync        rebuild one table and swap it in (--table schema.name)\n"
       "  status        show lag, watermarks, slot health\n"
       "  doctor        explain current alerts with remediation\n"
       "  cutover       final consistency steps (sequence setval, checks)\n"
@@ -51,6 +53,9 @@ struct Args {
   bool resume = false;
   int workers = 0;
   std::uint64_t rows_per_partition = 0;
+  std::string table;
+  bool drop_replaced = false;
+  int max_rounds = 0;
 };
 
 Args parse_args(int argc, char** argv) {
@@ -75,6 +80,11 @@ Args parse_args(int argc, char** argv) {
     }
     if (std::strcmp(argv[i], "--stop-after-rows") == 0 && i + 1 < argc) {
       args.stop_after_rows = std::strtoull(argv[i + 1], nullptr, 10);
+    }
+    if (std::strcmp(argv[i], "--table") == 0 && i + 1 < argc) args.table = argv[i + 1];
+    if (std::strcmp(argv[i], "--drop-replaced") == 0) args.drop_replaced = true;
+    if (std::strcmp(argv[i], "--max-rounds") == 0 && i + 1 < argc) {
+      args.max_rounds = static_cast<int>(std::strtol(argv[i + 1], nullptr, 10));
     }
   }
   return args;
@@ -145,6 +155,51 @@ int cmd_run(const Args& args) {
               static_cast<unsigned long long>(stats->rows_in),
               static_cast<unsigned long long>(stats->rows_applied),
               stats->watermark.to_string().c_str());
+  return 0;
+}
+
+int cmd_resync(const Args& args) {
+  auto cfg = lb::Config::load(args.config_path);
+  if (!cfg) {
+    std::fprintf(stderr, "config: %s\n", cfg.error().message.c_str());
+    return lb::exit_code(cfg.error().cls);
+  }
+  if (auto ok = cfg->validate(); !ok) {
+    std::fprintf(stderr, "config: %s\n", ok.error().message.c_str());
+    return lb::exit_code(ok.error().cls);
+  }
+  if (args.table.empty()) {
+    std::fprintf(stderr, "resync: --table schema.name is required\n");
+    return lb::exit_code(lb::ErrorClass::config);
+  }
+  std::signal(SIGINT, on_signal);
+  std::signal(SIGTERM, on_signal);
+
+  lb::ResyncOptions opts;
+  opts.table = args.table;
+  opts.verbose = args.verbose;
+  opts.dry_run = args.dry_run;
+  opts.drop_replaced = args.drop_replaced;
+  if (args.workers > 0) opts.workers = args.workers;
+  if (args.rows_per_partition > 0) opts.rows_per_partition = args.rows_per_partition;
+  if (args.max_rounds > 0) opts.max_rounds = args.max_rounds;
+
+  auto stats = lb::run_resync(*cfg, opts, g_stop);
+  if (!stats) {
+    std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(stats.error().cls)).c_str(),
+                 stats.error().message.c_str());
+    return lb::exit_code(stats.error().cls);
+  }
+  if (args.dry_run) return 0;
+  std::printf("resynced %s: rows=%llu rounds=%d shadow_point=%s swapped_at=%s\n",
+              args.table.c_str(), static_cast<unsigned long long>(stats->rows_copied),
+              stats->rounds, stats->shadow_point.to_string().c_str(),
+              stats->swapped_at.to_string().c_str());
+  if (!stats->replaced_table.empty()) {
+    // Invariant 6: the old table is the operator's, not ours to delete.
+    std::printf("the table it replaced is kept as %s\n  drop it with: DROP TABLE %s;\n",
+                stats->replaced_table.c_str(), stats->replaced_table.c_str());
+  }
   return 0;
 }
 
@@ -287,6 +342,9 @@ int main(int argc, char** argv) {
   }
   if (args.command == "snapshot") {
     return cmd_snapshot(args);
+  }
+  if (args.command == "resync") {
+    return cmd_resync(args);
   }
   if (args.command == "status") {
     return cmd_status(args);

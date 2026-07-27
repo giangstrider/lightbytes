@@ -9,6 +9,7 @@
 #include "lb/config.hpp"
 #include "lb/error.hpp"
 #include "lb/lsn.hpp"
+#include "lb/pg/conn.hpp"
 
 namespace lb {
 
@@ -58,5 +59,20 @@ struct SnapshotOptions {
 std::expected<SnapshotStats, Error> run_snapshot(const Config& cfg,
                                                  const SnapshotOptions& opts,
                                                  const std::atomic<bool>& stop);
+
+// Streams one CTID range from source to destination: COPY TO STDOUT piped
+// straight into COPY FROM STDIN. Bytes move source -> client -> target without
+// ever being parsed into rows — the "do no work" path for bulk load.
+//
+// `dst_relation` is an already-quoted relation name and need not match the
+// source's: a resync copies the same range into a shadow table.
+//
+// The caller wraps this in a destination transaction together with whatever
+// records the partition as done, so rows and progress commit or vanish together.
+// Recording completion separately would be a dual write: a crash in the gap
+// re-copies the partition and duplicates every row in it.
+std::expected<std::uint64_t, Error> copy_partition(pg::Conn& src, pg::Conn& dst,
+                                                   const Partition& part,
+                                                   const std::string& dst_relation);
 
 }  // namespace lb

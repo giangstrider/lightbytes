@@ -38,16 +38,11 @@ std::string quote_literal(std::string_view s) {
 
 constexpr std::uint32_t kMaxBlock = 0xFFFFFFFFu;
 
-// Streams one CTID range from source to target: COPY TO STDOUT piped straight
-// into COPY FROM STDIN. Bytes move source -> client -> target without ever
-// being parsed into rows — the "do no work" path for bulk load.
-//
-// The caller wraps this in a destination transaction together with the ledger
-// insert, so a partition's rows and its "done" record commit or vanish
-// together. Recording completion separately would be a dual write: a crash in
-// the gap re-copies the partition and duplicates every row in it.
+}  // namespace
+
 std::expected<std::uint64_t, Error> copy_partition(pg::Conn& src, pg::Conn& dst,
-                                                   const Partition& part) {
+                                                   const Partition& part,
+                                                   const std::string& dst_relation) {
   const std::string relation = quote_ident(part.schema) + "." + quote_ident(part.table);
   std::string predicate;
   if (part.end_block == kMaxBlock) {
@@ -58,7 +53,7 @@ std::expected<std::uint64_t, Error> copy_partition(pg::Conn& src, pg::Conn& dst,
   }
   const std::string src_sql =
       "COPY (SELECT * FROM " + relation + " WHERE " + predicate + ") TO STDOUT";
-  const std::string dst_sql = "COPY " + relation + " FROM STDIN";
+  const std::string dst_sql = "COPY " + dst_relation + " FROM STDIN";
 
   PGconn* s = src.raw();
   PGconn* d = dst.raw();
@@ -126,8 +121,6 @@ std::expected<std::uint64_t, Error> copy_partition(pg::Conn& src, pg::Conn& dst,
   while ((dend = PQgetResult(d)) != nullptr) PQclear(dend);
   return rows;
 }
-
-}  // namespace
 
 std::string Partition::id() const {
   return schema + "." + table + ":" + std::to_string(start_block) + "-" +
@@ -358,7 +351,8 @@ std::expected<SnapshotStats, Error> run_snapshot(const Config& cfg,
         if (!failed.exchange(true)) first_error = r.error();
         break;
       }
-      auto rows = copy_partition(*src, *dst, part);
+      auto rows = copy_partition(*src, *dst, part,
+                                 quote_ident(part.schema) + "." + quote_ident(part.table));
       if (!rows) {
         (void)dst->query("ROLLBACK");
         std::lock_guard lock(mu);

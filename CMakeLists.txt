@@ -60,6 +60,7 @@ add_library(lb_core
   src/lb/pipeline.cpp
   src/lb/pivot.cpp
   src/lb/relation.cpp
+  src/lb/resync.cpp
   src/lb/sink/postgres.cpp
   src/lb/net/http.cpp
   src/lb/sink/sigv4.cpp
@@ -94,6 +95,7 @@ if(LB_BUILD_TESTS)
     tests/test_pivot.cpp
     tests/test_drain.cpp
     tests/test_heartbeat.cpp
+    tests/test_resync.cpp
     tests/test_parquet.cpp
     tests/test_sigv4.cpp
     tests/test_snowflake.cpp

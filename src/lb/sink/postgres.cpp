@@ -16,14 +16,6 @@ std::string quote_ident(std::string_view name) {
   return out;
 }
 
-std::string quoted_relation(const RelationInfo& rel) {
-  return quote_ident(rel.ns) + "." + quote_ident(rel.name);
-}
-
-std::string staging_name(const RelationInfo& rel) {
-  return "lightbytes." + quote_ident("stg_" + std::to_string(rel.oid));
-}
-
 // Joins a row's replica-identity values into a dedup key. The separator is a
 // byte that cannot appear in a Postgres text-format value.
 std::string pk_key(const ColumnBatch& batch, std::size_t row,
@@ -70,6 +62,29 @@ std::expected<PostgresSink, Error> PostgresSink::open(const std::string& dsn,
                                      " is below the supported minimum (13)"});
   }
   return PostgresSink(std::move(*conn), std::move(pipeline_id), version);
+}
+
+bool PostgresSink::applies(const RelationInfo& rel) const {
+  return !redirect_ || rel.qualified_name() == redirect_->source_qualified;
+}
+
+std::string PostgresSink::target_ns(const RelationInfo& rel) const {
+  return redirect_ && applies(rel) ? redirect_->dst_ns : rel.ns;
+}
+
+std::string PostgresSink::target_name(const RelationInfo& rel) const {
+  return redirect_ && applies(rel) ? redirect_->dst_name : rel.name;
+}
+
+std::string PostgresSink::target_relation(const RelationInfo& rel) const {
+  return quote_ident(target_ns(rel)) + "." + quote_ident(target_name(rel));
+}
+
+std::string PostgresSink::staging_name(const RelationInfo& rel) const {
+  // A resync runs alongside the live pipeline against the same destination, so
+  // its staging table cannot be the one the live applier is truncating.
+  const std::string prefix = redirect_ ? "rs_stg_" : "stg_";
+  return "lightbytes." + quote_ident(prefix + std::to_string(rel.oid));
 }
 
 std::expected<void, Error> PostgresSink::exec(const std::string& sql) {
@@ -123,6 +138,9 @@ std::expected<void, Error> PostgresSink::advance_watermark(Lsn lsn) {
 }
 
 std::expected<void, Error> PostgresSink::ensure_target_table(const RelationInfo& rel) {
+  // In resync mode this sink manages exactly one shadow table. Every other
+  // relation belongs to the live pipeline, down to its DDL.
+  if (!applies(rel)) return {};
   // Built-in type OIDs are stable across Postgres versions, so the target can
   // resolve the source's type OIDs against its own catalog. Custom types would
   // not match — a documented v0.1 limitation surfaced as a clear error.
@@ -144,8 +162,10 @@ std::expected<void, Error> PostgresSink::ensure_target_table(const RelationInfo&
     }
     cols += ", PRIMARY KEY (" + key_list + ")";
   }
-  if (auto r = exec("CREATE SCHEMA IF NOT EXISTS " + quote_ident(rel.ns)); !r) return r;
-  if (auto r = exec("CREATE TABLE IF NOT EXISTS " + quoted_relation(rel) + " (" + cols + ")");
+  if (auto r = exec("CREATE SCHEMA IF NOT EXISTS " + quote_ident(target_ns(rel))); !r) {
+    return r;
+  }
+  if (auto r = exec("CREATE TABLE IF NOT EXISTS " + target_relation(rel) + " (" + cols + ")");
       !r) {
     return r;
   }
@@ -162,7 +182,7 @@ std::expected<void, Error> PostgresSink::reconcile_columns(const RelationInfo& r
       "JOIN pg_class c ON c.oid = a.attrelid "
       "JOIN pg_namespace n ON n.oid = c.relnamespace "
       "WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped",
-      {rel.ns, rel.name});
+      {target_ns(rel), target_name(rel)});
   if (!existing) return std::unexpected(existing.error());
 
   std::map<std::string, std::string> target_columns;
@@ -183,7 +203,7 @@ std::expected<void, Error> PostgresSink::reconcile_columns(const RelationInfo& r
         "SELECT format_type($1::oid, $2::int4)",
         {std::to_string(col.type_oid), std::to_string(col.typmod)});
     if (!type_name) return std::unexpected(type_name.error());
-    if (auto r = exec("ALTER TABLE " + quoted_relation(rel) + " ADD COLUMN IF NOT EXISTS " +
+    if (auto r = exec("ALTER TABLE " + target_relation(rel) + " ADD COLUMN IF NOT EXISTS " +
                       quote_ident(col.name) + " " + *type_name);
         !r) {
       return std::unexpected(Error{
@@ -287,7 +307,7 @@ std::expected<void, Error> PostgresSink::copy_into_staging(
 }
 
 std::expected<void, Error> PostgresSink::merge_relation(const RelationInfo& rel) {
-  const std::string target = quoted_relation(rel);
+  const std::string target = target_relation(rel);
   const std::string stg = staging_name(rel);
   const auto keys = rel.key_indices();
   if (keys.empty()) {
@@ -366,13 +386,29 @@ std::expected<ApplyStats, Error> PostgresSink::apply(const std::vector<BatchPtr>
 
   // Replay guard: anything at or below the durable watermark has already been
   // applied (the slot may re-deliver it after a crash on either side).
+  //
+  // `stream_watermark` tracks the position of everything in this group, applied
+  // or not. In resync mode the stream still carries every published relation and
+  // we drop all but one — but the position has to move past them anyway, or a
+  // catch-up on a busy database never converges.
+  Lsn stream_watermark = watermark_;
   std::vector<const ColumnBatch*> live;
   for (const auto& b : batches) {
     if (b->empty()) continue;
+    if (b->last_lsn().value > stream_watermark.value) stream_watermark = b->last_lsn();
     if (b->last_lsn().value <= watermark_.value) continue;
+    if (!applies(b->relation())) continue;
     live.push_back(b.get());
   }
-  if (live.empty()) return stats;
+  if (live.empty()) {
+    // Nothing here is ours. Safe to record the position on its own: there is no
+    // data of ours to keep it company, exactly as on the idle path.
+    if (stream_watermark.value > watermark_.value) {
+      if (auto r = advance_watermark(stream_watermark); !r) return std::unexpected(r.error());
+      stats.watermark = watermark_;
+    }
+    return stats;
+  }
 
   // Group by relation, preserving arrival (commit) order within each.
   std::vector<std::uint32_t> relation_order;
@@ -389,7 +425,7 @@ std::expected<ApplyStats, Error> PostgresSink::apply(const std::vector<BatchPtr>
   // during apply. Best-effort — it needs elevated privileges on some servers.
   (void)exec("SET LOCAL session_replication_role = 'replica'");
 
-  Lsn new_watermark = watermark_;
+  Lsn new_watermark = stream_watermark;
   std::uint64_t last_batch_id = 0;
 
   for (const auto oid : relation_order) {

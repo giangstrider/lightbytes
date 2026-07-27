@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <string>
 
 #include "lb/config.hpp"
@@ -10,6 +11,18 @@
 #include "lb/lsn.hpp"
 
 namespace lb {
+
+// Resync catch-up mode (DESIGN §7): the same receive-and-apply loop, but reading
+// from the resync slot under its own progress row and applying exactly one
+// relation into a shadow table. The live pipeline keeps running untouched on its
+// own slot — that is what makes the eventual swap a rename rather than downtime.
+struct ResyncTarget {
+  std::string slot;          // resync slot, created with an exported snapshot
+  std::string progress_id;   // the shadow's own apply_progress row
+  std::string source_table;  // "public.orders"
+  std::string shadow_ns;
+  std::string shadow_table;
+};
 
 struct PipelineStats {
   std::uint64_t frames = 0;
@@ -30,6 +43,10 @@ struct PipelineOptions {
   // Loopback admin listener; 0 disables it. 9090 would collide with
   // Prometheus itself, hence 7644.
   std::uint16_t admin_port = 7644;
+  // Set to run as a resync catch-up instead of the live pipeline. The heartbeat
+  // is skipped in that mode: the live pipeline is already keeping the source
+  // moving, and a second emitter would only add WAL.
+  std::optional<ResyncTarget> resync;
 };
 
 // Runs the Pg -> Pg CDC pipeline: receiver -> parser -> pivot -> sink.

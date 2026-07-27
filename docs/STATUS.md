@@ -16,6 +16,7 @@ Each of these has been run and observed passing, not merely written.
 | Snapshot → CDC handoff | Same rig: changes after the consistent point arrive with no gap or duplicate. |
 | Schema evolution | `run_ddl_rig.sh`: ADD COLUMN mid-stream, DROP COLUMN leaving destination data intact, ADD/DROP churn — common columns hash identical. |
 | Preflights | `run_check_rig.sh`: healthy source passes; missing replica identity exits 12; unreachable source exits 11. |
+| Per-table resync | `run_resync_rig.sh` on PG13 and PG17: one published table is damaged on the destination in a range nothing writes again (and the damage is asserted visible first), then resynced **with the pipeline running and writes flowing to both tables**. Afterwards the resynced table matches the source, the other published table was never disturbed, the same still-running process keeps replicating into the swapped-in table, the replaced table is kept, and a restart across the swap is clean. `--drop-replaced` drops it; the resync slot does not leak. |
 | Idle slot hygiene | `run_heartbeat_rig.sh` on PG13 and PG17: ~114 MB of WAL written to an *unpublished* table while the publication is quiet, and the slot came out of it retaining **824 bytes**. `restart_lsn` and the destination watermark both advanced; 21 heartbeats emitted, 21 round-tripped, 0 failures. Rows written after the idle advance still arrive, including across a SIGKILL — that is what proves the advance does not overshoot the replay guard. `interval = 0` emits nothing. |
 | Streamed transactions (proto v2) | Source with `logical_decoding_work_mem=64kB`: a 50k-row transaction replicated exactly; a rolled-back 40k-row transaction left zero rows. |
 | Parquet writer | pyarrow reads the files back — NULLs, UTF-8, zstd, and the CDC metadata columns with the unchanged-mask. |
@@ -37,7 +38,21 @@ Each of these has been run and observed passing, not merely written.
 3. ~~`run_snapshot_rig.sh` has never passed on PG13.~~ **Resolved** — CI's
    `live-check` job runs all four rigs on PG 13/14/15/16/17 and passes.
 
-4. **The heartbeat has only been run on PG13 and PG17 locally**, not on 14/15/16
+4. **Two resync paths the rig does not reach.**
+   - The **retry loop never ran**: the shadow won on round 1 in every rig run, on
+     both versions, so the `max_rounds` path — live pipeline still ahead after a
+     catch-up, roll the swap back and go again — has only been reasoned about. It
+     needs a source busy enough to outrun a 40k-row copy, which is hard to make
+     deterministic in a rig. The rollback it depends on is a plain `ROLLBACK`
+     before any DDL, so the failure mode if it is wrong is a failed resync rather
+     than a bad swap, but that is an argument about blast radius, not evidence.
+   - A **killed resync restarts its copy from zero.** There is deliberately no
+     per-partition ledger: it is one table, and the shadow is dropped and rebuilt
+     on the next attempt. Fine for the tables this is reached for, wrong for a
+     multi-hour one — the snapshot's ledger is the model to copy when that shows
+     up.
+
+5. **The heartbeat has only been run on PG13 and PG17 locally**, not on 14/15/16
    — CI covers those. The two claims it was written to settle both held:
    - a transactional `pg_logical_emit_message` does reach the client on PG13,
      where pgoutput has no `messages` option, via the empty transaction around
@@ -47,7 +62,7 @@ Each of these has been run and observed passing, not merely written.
      overshoot: rows written after the advance arrived, and again across a
      SIGKILL.
 
-Gaps (2) and (3) above are closed by CI. Gap 1 needs an account; gap 4 needs the
+Gaps (2) and (3) above are closed by CI. Gap 1 needs an account; gap 5 needs the
 CI matrix, which covers the three versions this machine has not run.
 
 ### Two CI jobs are parked (`workflow_dispatch` only)
@@ -74,10 +89,14 @@ documented in `.github/workflows/ci.yml` where the work would happen:
 
 ## Next work, in the order I'd take it
 
-1. **Finish v0.4**: ✅ heartbeat for idle publications; ⬜ shadow-swap
+1. **Finish v0.4**: ✅ heartbeat for idle publications; ✅ shadow-swap
    `resync --table`; ⬜ slot-invalidation → auto-resnapshot state machine. The
-   remaining two are rig-testable and share machinery — resync is the recovery
-   path the invalidation state machine drives, so it comes first.
+   last one now has its mechanism: an invalidated slot means the destination is
+   authoritative but unreachable from the WAL, so recovery is a resync of every
+   published table plus a fresh slot. What it still needs is the state machine
+   around that — detect `wal_status = 'lost'` / `invalidation_reason`, stop
+   applying, drop and recreate the slot, resync each table, resume — and a rig
+   that invalidates a slot for real (`max_slot_wal_keep_size` plus enough WAL).
 2. **A Snowflake rig**, once an account exists. Highest-value single item —
    it converts the largest block of unverified code into verified code.
 3. **Vendor libpq/OpenSSL/curl/zstd** so `-static` works and the
@@ -102,6 +121,7 @@ integration rig; none from unit tests.
 | Snapshot ledger on a separate connection from the COPY | Dual write — a kill in the gap re-copied the partition, duplicating rows | snapshot rig |
 | Snapshot target DDL omitted the primary key | Nothing structurally prevented the duplication above | snapshot rig |
 | Snapshot partitions re-planned from `pg_class` stats | Autovacuum moves those stats; resume produced different ranges than recorded, re-copying completed work | snapshot rig (after being made non-vacuous) |
+| Table swap renamed the table but not its indexes | `RENAME TO` leaves index names alone and `SET SCHEMA` drags them along, so the shadow's `rs_<oid>_pkey` ended up on the operator's table and the old `<table>_pkey` moved into the `lightbytes` schema — the **second** resync of a table then failed outright on the duplicate index name | resync rig (step 8 exists to run resync twice) |
 
 The last one only failed loudly because the mirrored primary key turned silent
 duplication into a constraint violation — worth remembering when weighing

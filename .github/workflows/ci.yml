@@ -66,6 +66,8 @@ jobs:
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_ddl_rig.sh ./build/lightbytes
       - name: Heartbeat rig — quiet publication must not pin WAL (postgres:${{ matrix.pg }})
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_heartbeat_rig.sh ./build/lightbytes
+      - name: Resync rig — rebuild one table and swap it in live (postgres:${{ matrix.pg }})
+        run: PG_VERSION=${{ matrix.pg }} tests/integration/run_resync_rig.sh ./build/lightbytes
 
   sanitize:
     strategy:

@@ -25,6 +25,7 @@ lightbytes check         12 preflights against source and sink
 lightbytes setup-source  create/reconcile publication (+ PG15 column lists)
 lightbytes snapshot      parallel CTID load (--resume, --workers, --rows-per-partition)
 lightbytes run           stream CDC; /metrics + /healthz on 127.0.0.1:7644
+lightbytes resync        rebuild one table into a shadow and swap it in, pipeline live
 lightbytes status        slot health, watermark, lag
 lightbytes doctor        findings with remediation; exit code by severity
 ```
@@ -54,14 +55,14 @@ python3 -m venv /tmp/lbverify && /tmp/lbverify/bin/pip install pyarrow pyjwt cry
 
 Two tiers, and both matter:
 
-- **Unit** (`tests/`, ~73 cases) — a dependency-free harness in `lb_test.hpp`.
+- **Unit** (`tests/`, ~85 cases) — a dependency-free harness in `lb_test.hpp`.
   `LB_TEST(name)` registers, `LB_CHECK(expr)` asserts.
 - **Integration rigs** (`tests/integration/*.sh`) — real Postgres in Docker.
-  These are where the real bugs have been found; every one of the five bugs
-  fixed so far came from a rig, not from unit tests.
+  These are where the real bugs have been found; every bug fixed so far came
+  from a rig, not from unit tests.
 
 ```sh
-for r in check cdc snapshot ddl heartbeat; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
+for r in check cdc snapshot ddl heartbeat resync; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
 PG_VERSION=13 tests/integration/run_cdc_rig.sh ./build/lightbytes   # oldest supported
 ```
 
@@ -139,6 +140,17 @@ that the kill actually interrupted something.
   `in_transaction()` is false. Anything that reports a flush position (idle
   advance, watermark persistence) must check `Pivot::buffered_rows()` too, or the
   slot can advance past rows that exist only in memory.
+- **`RENAME TO` does not rename indexes, and `SET SCHEMA` takes them with it.**
+  A table swap that only renames leaves the shadow's `rs_<oid>_pkey` sitting on
+  the operator's table and marches the old `<table>_pkey` into whatever schema
+  you parked the old table in — where the next swap collides with it. Constraint
+  names have to be moved deliberately. The resync rig asserts the swapped-in
+  table kept its original primary key name, because this failed exactly once.
+- **The live pipeline's watermark can be frozen by locking its `apply_progress`
+  row** — it cannot advance without committing data through that row, which is
+  invariant 2 used as a synchronisation primitive. Take the table lock FIRST
+  though: an apply transaction already in flight holds the table and is on its
+  way to the row, so grabbing the row first deadlocks against it.
 - **pgoutput's empty-transaction behaviour is version-dependent.** PG13/14 send
   Begin/Commit for a transaction with nothing published in it; PG15 started
   skipping them (and sends a keepalive instead). Anything that reasons about "the

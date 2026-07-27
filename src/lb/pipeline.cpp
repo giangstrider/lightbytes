@@ -75,9 +75,17 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
                                  "v0.1 requires [sink.postgres]; the Snowflake sink is v0.3"});
   }
 
+  const std::string slot_name = opts.resync ? opts.resync->slot : cfg.source.slot;
+  const std::string progress_id = opts.resync ? opts.resync->progress_id : cfg.source.slot;
+
   // --- sink first: its watermark decides where we resume from ---
-  auto sink = sink::PostgresSink::open(cfg.sink_postgres->dsn, cfg.source.slot);
+  auto sink = sink::PostgresSink::open(cfg.sink_postgres->dsn, progress_id);
   if (!sink) return std::unexpected(sink.error());
+  if (opts.resync) {
+    sink->set_redirect(sink::RelationRedirect{.source_qualified = opts.resync->source_table,
+                                              .dst_ns = opts.resync->shadow_ns,
+                                              .dst_name = opts.resync->shadow_table});
+  }
   if (auto r = sink->ensure_metadata(); !r) return std::unexpected(r.error());
   auto watermark = sink->read_watermark();
   if (!watermark) return std::unexpected(watermark.error());
@@ -92,7 +100,7 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
   // --- source ---
   auto stream = pg::ReplicationStream::connect(cfg.source.dsn);
   if (!stream) return std::unexpected(stream.error());
-  auto slot = stream->ensure_slot(cfg.source.slot);
+  auto slot = stream->ensure_slot(slot_name);
   if (!slot) return std::unexpected(slot.error());
   if (opts.verbose) {
     std::printf("slot '%s': %s, consistent point %s\n", slot->name.c_str(),
@@ -106,7 +114,7 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
   const Lsn catch_up_target = identity->current_wal_end;
 
   pg::StreamOptions stream_opts;
-  stream_opts.slot = cfg.source.slot;
+  stream_opts.slot = slot_name;
   stream_opts.publication = cfg.source.publication;
   // Protocol v2 (PG14+): large in-progress transactions arrive as interleaved
   // per-xid chunks instead of being buffered whole on the publisher. That
@@ -157,7 +165,8 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
   // first; this keeps run_pipeline correct when called directly).
   const auto hb_interval = parse_duration(cfg.heartbeat.interval, "heartbeat.interval");
   if (!hb_interval) return std::unexpected(hb_interval.error());
-  auto heartbeat = Heartbeat::create(cfg.source.dsn, cfg.source.slot, *hb_interval);
+  auto heartbeat = Heartbeat::create(cfg.source.dsn, cfg.source.slot,
+                                     opts.resync ? std::chrono::seconds{0} : *hb_interval);
   counters.heartbeat_enabled.set(heartbeat.enabled() ? 1 : 0);
   if (opts.verbose) {
     if (heartbeat.enabled()) {

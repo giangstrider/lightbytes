@@ -2,7 +2,7 @@
 
 **A single-binary, C++ data-movement engine.** Postgres WAL CDC + parallel snapshot → Postgres and Snowflake — built to be to data movement what DuckDB is to analytics: one small static binary, TB-scale replication on a single machine, larger-than-memory by design, true streaming semantics.
 
-> **Status: Postgres → Postgres replication works.** Design is done — see [DESIGN.md](DESIGN.md). Shipped: live preflights (`check`), parallel CTID snapshot with per-partition resume (`snapshot`), CDC with exactly-once apply (`run`), automatic schema evolution, and slot/lag diagnostics (`status`, `doctor`). Verified on Postgres 13–17 including a chaos suite of hard kills. The Snowflake sink is next.
+> **Status: Postgres → Postgres replication works.** Design is done — see [DESIGN.md](DESIGN.md). Shipped: live preflights (`check`), parallel CTID snapshot with per-partition resume (`snapshot`), CDC with exactly-once apply (`run`), automatic schema evolution, and slot/lag diagnostics (`status`, `doctor`). Verified on Postgres 13–17 including a chaos suite of hard kills. The Snowflake sink is **experimental**: its Parquet, JWT, SigV4 and SQL generation are unit-verified, but its HTTP paths have never run against a real account.
 
 ## Why
 

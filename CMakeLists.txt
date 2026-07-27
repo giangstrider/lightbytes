@@ -39,6 +39,11 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(tomlplusplus)
 
 find_package(PostgreSQL REQUIRED)
+# zstd: Homebrew keeps it keg-only on macOS, so search its prefix explicitly.
+find_package(OpenSSL REQUIRED)
+find_package(CURL REQUIRED)
+find_library(ZSTD_LIB zstd REQUIRED HINTS /opt/homebrew/opt/zstd/lib /usr/local/opt/zstd/lib)
+find_path(ZSTD_INCLUDE zstd.h REQUIRED HINTS /opt/homebrew/opt/zstd/include /usr/local/opt/zstd/include)
 
 add_library(lb_core
   src/lb/check.cpp
@@ -46,6 +51,8 @@ add_library(lb_core
   src/lb/metrics.cpp
   src/lb/batch.cpp
   src/lb/drain.cpp
+  src/lb/format/parquet.cpp
+  src/lb/format/thrift.cpp
   src/lb/http.cpp
   src/lb/pg/conn.cpp
   src/lb/pg/replication.cpp
@@ -53,6 +60,10 @@ add_library(lb_core
   src/lb/pivot.cpp
   src/lb/relation.cpp
   src/lb/sink/postgres.cpp
+  src/lb/net/http.cpp
+  src/lb/sink/sigv4.cpp
+  src/lb/sink/snowflake.cpp
+  src/lb/sink/snowflake_auth.cpp
   src/lb/setup_source.cpp
   src/lb/snapshot.cpp
   src/lb/status.cpp
@@ -60,7 +71,10 @@ add_library(lb_core
   src/lb/pgoutput/parser.cpp
 )
 target_include_directories(lb_core PUBLIC src)
-target_link_libraries(lb_core PUBLIC tomlplusplus::tomlplusplus PostgreSQL::PostgreSQL)
+target_link_libraries(lb_core PUBLIC tomlplusplus::tomlplusplus PostgreSQL::PostgreSQL ${ZSTD_LIB} OpenSSL::Crypto CURL::libcurl)
+if(ZSTD_INCLUDE)
+  target_include_directories(lb_core PUBLIC ${ZSTD_INCLUDE})
+endif()
 
 add_executable(lightbytes src/main.cpp)
 target_link_libraries(lightbytes PRIVATE lb_core)
@@ -78,6 +92,10 @@ if(LB_BUILD_TESTS)
     tests/test_pgoutput_parser.cpp
     tests/test_pivot.cpp
     tests/test_drain.cpp
+    tests/test_parquet.cpp
+    tests/test_sigv4.cpp
+    tests/test_snowflake.cpp
+    tests/test_snowflake_auth.cpp
   )
   target_link_libraries(lightbytes_tests PRIVATE lb_core)
   add_test(NAME unit COMMAND lightbytes_tests)

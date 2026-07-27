@@ -49,6 +49,13 @@ jobs:
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
+      - name: Pre-pull postgres:${{ matrix.pg }} (registry pulls flake)
+        run: |
+          for i in 1 2 3; do
+            docker pull postgres:${{ matrix.pg }} && exit 0
+            echo "pull attempt $i failed; retrying"; sleep 10
+          done
+          exit 1
       - name: Preflight rig (postgres:${{ matrix.pg }})
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_check_rig.sh ./build/lightbytes
       - name: CDC rig — replicate + 5 hard kills (postgres:${{ matrix.pg }})
@@ -94,10 +101,16 @@ jobs:
           sudo apt-get install -y libpq-dev libssl-dev libcurl4-openssl-dev libzstd-dev
           clang-18 g++-14
       - name: Configure
-        run: >
-          cmake -B build -DCMAKE_BUILD_TYPE=Debug
-          -DCMAKE_CXX_COMPILER=clang++-18
-          -DLB_FUZZ=ON -DLB_BUILD_TESTS=OFF
+        run: |
+          GCC_DIR=$(ls -d /usr/lib/gcc/x86_64-linux-gnu/*/ | sort -V | tail -1)
+          echo "clang will use GCC toolchain: ${GCC_DIR}"
+          echo "std::expected available:"; \
+            echo '#include <expected>' | clang++-18 -std=c++23 \
+            --gcc-install-dir="${GCC_DIR}" -x c++ -fsyntax-only - && echo yes
+          cmake -B build -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_CXX_FLAGS="--gcc-install-dir=${GCC_DIR}" \
+            -DLB_FUZZ=ON -DLB_BUILD_TESTS=OFF
       - name: Build fuzz target
         run: cmake --build build -j --target fuzz_pgoutput
       - name: Fuzz smoke run

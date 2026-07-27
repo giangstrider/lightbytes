@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
@@ -94,6 +95,7 @@ jobs:
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=Debug
           -DCMAKE_CXX_COMPILER=clang++-18
+          -DCMAKE_CXX_FLAGS=-stdlib=libc++
           -DLB_FUZZ=ON -DLB_BUILD_TESTS=OFF
       - name: Build fuzz target
         run: cmake --build build -j --target fuzz_pgoutput
@@ -101,9 +103,11 @@ jobs:
         run: ./build/fuzz_pgoutput -runs=50000 -max_len=4096
 
   static-musl:
-    # Best-effort until the vendored-deps work lands: static linking against
-    # alpine's libpq is the intended release shape (DESIGN.md §13) but is not
-    # yet a gate. Remove continue-on-error once vendoring is done.
+    # The intended release shape (DESIGN.md §13), blocked on vendoring:
+    # Alpine ships libpq.so but no libpq.a, so a fully static binary needs
+    # libpq/OpenSSL/curl/zstd built from source. Runs on demand rather than
+    # reporting a known-pending failure on every PR.
+    if: github.event_name == 'workflow_dispatch'
     continue-on-error: true
     runs-on: ubuntu-latest
     container: alpine:3.20

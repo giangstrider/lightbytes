@@ -29,11 +29,9 @@ Each of these has been run and observed passing, not merely written.
    `src/lb/sink/snowflake.hpp` carries the banner. Everything beneath the HTTP
    layer is verified; the transport is not.
 
-2. **Integration rigs have not been re-run since the Snowflake commit
-   (`d8c8b22`).** They all passed immediately before it, and that change is
-   additive (new `format/`, `net/`, `sink/snowflake*` plus CMake wiring), so
-   regressions are unlikely — but unproven. **Re-run them first on the new
-   machine.**
+2. ~~Integration rigs have not been re-run since the Snowflake commit.~~
+   **Resolved** — CI re-ran all four rigs across PG 13–17 after that commit
+   and they pass.
 
 3. ~~`run_snapshot_rig.sh` has never passed on PG13.~~ **Resolved** — CI's
    `live-check` job runs all four rigs on PG 13/14/15/16/17 and passes.
@@ -64,13 +62,13 @@ documented in `.github/workflows/ci.yml` where the work would happen:
 
 ## Next work, in the order I'd take it
 
-1. **Re-run the rigs** (`docs/SETUP.md` §4) and close gaps 2 and 3. Cheap, and
-   it re-establishes the baseline before anything is built on top.
-2. **Finish v0.4**: heartbeat for idle databases (`pg_logical_emit_message` so
+1. **Finish v0.4**: heartbeat for idle databases (`pg_logical_emit_message` so
    quiet publications don't pin WAL), shadow-swap `resync --table`, and the
    slot-invalidation → auto-resnapshot state machine. All rig-testable.
-3. **A Snowflake rig**, once an account exists. Highest-value single item —
+2. **A Snowflake rig**, once an account exists. Highest-value single item —
    it converts the largest block of unverified code into verified code.
+3. **Vendor libpq/OpenSSL/curl/zstd** so `-static` works and the
+   single-binary claim becomes true. Un-parks `static-musl`.
 4. **v0.2 leftovers**: `binary=true` + COPY BINARY, gated on a per-type
    differential round-trip suite (numeric, timestamps, arrays, bytea). Note
    the research finding that binary is *not* faster for narrow integer rows,

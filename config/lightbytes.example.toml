@@ -37,3 +37,10 @@ memory = "auto"               # 70% cgroup | min(4GiB, 25% RAM)
 # idle, or the source is a standby (which cannot write anyway).
 [heartbeat]
 interval = "30s"
+
+# When Postgres has removed WAL this pipeline still needed, there is no
+# incremental way forward. "resnapshot" rebuilds every published table from a
+# fresh slot and carries on; each table's previous copy is kept aside, so this
+# destroys nothing. "fail" stops with the remediation instead.
+[recovery]
+on_slot_invalidation = "resnapshot"

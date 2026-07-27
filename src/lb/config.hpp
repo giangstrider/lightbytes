@@ -57,6 +57,15 @@ struct HeartbeatConfig {
   std::string interval = "30s";
 };
 
+struct RecoveryConfig {
+  // What `run` does when the slot's WAL is gone (DESIGN §6.3). "resnapshot"
+  // rebuilds every published table and restarts CDC from a fresh slot; "fail"
+  // stops with the remediation and leaves it to an operator. Rebuilding destroys
+  // nothing — each table's previous copy is kept aside (invariant 6) — which is
+  // what makes the automatic choice the safe default.
+  std::string on_slot_invalidation = "resnapshot";
+};
+
 struct Config {
   SourcePostgres source;
   std::optional<SinkPostgres> sink_postgres;
@@ -64,6 +73,7 @@ struct Config {
   TablesConfig tables;
   Limits limits;
   HeartbeatConfig heartbeat;
+  RecoveryConfig recovery;
 
   static std::expected<Config, Error> load(const std::string& path);
 

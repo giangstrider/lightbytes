@@ -16,6 +16,8 @@ Each of these has been run and observed passing, not merely written.
 | Snapshot → CDC handoff | Same rig: changes after the consistent point arrive with no gap or duplicate. |
 | Schema evolution | `run_ddl_rig.sh`: ADD COLUMN mid-stream, DROP COLUMN leaving destination data intact, ADD/DROP churn — common columns hash identical. |
 | Preflights | `run_check_rig.sh`: healthy source passes; missing replica identity exits 12; unreachable source exits 11. |
+| Slot-invalidation recovery | `run_invalidation_rig.sh` on **PG 13/14/15/16/17**: `max_slot_wal_keep_size=2MB` plus a pile of WAL and a checkpoint, then the rig waits for *Postgres* to report `wal_status = 'lost'` before proceeding — so it cannot pass against a healthy slot. The changes made while the slot was dead all land: 401 inserts present, 201 deletes genuinely gone, 200 updates applied. Both policies checked (`fail` exits 13 without touching the watermark; `resnapshot` rebuilds), previous copies kept, resync slot not leaked, and a second run is a plain no-op rather than another rebuild. |
+| `status` / `doctor` against a live server | Same rig, in both states: exit 0 and a slot report when healthy, exit 13 naming the invalidation when lost, exit 0 again after recovery. This is new coverage — see the PG16 bug in the table below. |
 | Per-table resync | `run_resync_rig.sh` on PG13 and PG17: one published table is damaged on the destination in a range nothing writes again (and the damage is asserted visible first), then resynced **with the pipeline running and writes flowing to both tables**. Afterwards the resynced table matches the source, the other published table was never disturbed, the same still-running process keeps replicating into the swapped-in table, the replaced table is kept, and a restart across the swap is clean. `--drop-replaced` drops it; the resync slot does not leak. |
 | Idle slot hygiene | `run_heartbeat_rig.sh` on PG13 and PG17: ~114 MB of WAL written to an *unpublished* table while the publication is quiet, and the slot came out of it retaining **824 bytes**. `restart_lsn` and the destination watermark both advanced; 21 heartbeats emitted, 21 round-tripped, 0 failures. Rows written after the idle advance still arrive, including across a SIGKILL — that is what proves the advance does not overshoot the replay guard. `interval = 0` emits nothing. |
 | Streamed transactions (proto v2) | Source with `logical_decoding_work_mem=64kB`: a 50k-row transaction replicated exactly; a rolled-back 40k-row transaction left zero rows. |
@@ -89,18 +91,19 @@ documented in `.github/workflows/ci.yml` where the work would happen:
 
 ## Next work, in the order I'd take it
 
-1. **Finish v0.4**: ✅ heartbeat for idle publications; ✅ shadow-swap
-   `resync --table`; ⬜ slot-invalidation → auto-resnapshot state machine. The
-   last one now has its mechanism: an invalidated slot means the destination is
-   authoritative but unreachable from the WAL, so recovery is a resync of every
-   published table plus a fresh slot. What it still needs is the state machine
-   around that — detect `wal_status = 'lost'` / `invalidation_reason`, stop
-   applying, drop and recreate the slot, resync each table, resume — and a rig
-   that invalidates a slot for real (`max_slot_wal_keep_size` plus enough WAL).
-2. **A Snowflake rig**, once an account exists. Highest-value single item —
+**v0.4 is complete** — heartbeat, `resync --table` and slot-invalidation
+recovery all shipped and rig-verified. What is next:
+
+1. **A Snowflake rig**, once an account exists. Highest-value single item —
    it converts the largest block of unverified code into verified code.
-3. **Vendor libpq/OpenSSL/curl/zstd** so `-static` works and the
+2. **Vendor libpq/OpenSSL/curl/zstd** so `-static` works and the
    single-binary claim becomes true. Un-parks `static-musl`.
+3. **Recovery hardening the rigs point at.** Two things the invalidation work
+   left standing: recovery rebuilds tables one at a time (fine for the sizes it
+   is reached for, slow for a large database — the snapshot's worker pool is the
+   model), and a resync has no per-partition resume, so an interrupted one starts
+   its copy over. Both are bounded, known, and written down rather than fixed
+   speculatively.
 4. **v0.2 leftovers**: `binary=true` + COPY BINARY, gated on a per-type
    differential round-trip suite (numeric, timestamps, arrays, bytea). Note
    the research finding that binary is *not* faster for narrow integer rows,
@@ -111,8 +114,8 @@ documented in `.github/workflows/ci.yml` where the work would happen:
 
 ## Bugs found so far, and by what
 
-Kept as a record of which testing actually pays. Every one came from an
-integration rig; none from unit tests.
+Kept as a record of which testing actually pays. Every one came from a rig, or
+from writing a rig — never from unit tests, which is the argument for the rigs.
 
 | Bug | Consequence | Found by |
 |---|---|---|
@@ -121,6 +124,7 @@ integration rig; none from unit tests.
 | Snapshot ledger on a separate connection from the COPY | Dual write — a kill in the gap re-copied the partition, duplicating rows | snapshot rig |
 | Snapshot target DDL omitted the primary key | Nothing structurally prevented the duplication above | snapshot rig |
 | Snapshot partitions re-planned from `pg_class` stats | Autovacuum moves those stats; resume produced different ranges than recorded, re-copying completed work | snapshot rig (after being made non-vacuous) |
+| `status` and `doctor` queried `invalidation_reason` on PG16 | The column is **PG17**; PG16 has `conflicting`. Asking for a column the server lacks errors rather than degrading, so **both commands failed outright on PG16** — every invocation, not an edge case. CI had run PG16 since M0 and never noticed, because no rig ran `status` or `doctor` | reading the version gate while writing recovery, then confirmed against a live PG16 — now covered by the invalidation rig on all five versions |
 | Table swap renamed the table but not its indexes | `RENAME TO` leaves index names alone and `SET SCHEMA` drags them along, so the shadow's `rs_<oid>_pkey` ended up on the operator's table and the old `<table>_pkey` moved into the `lightbytes` schema — the **second** resync of a table then failed outright on the duplicate index name | resync rig (step 8 exists to run resync twice) |
 
 The last one only failed loudly because the mirrored primary key turned silent

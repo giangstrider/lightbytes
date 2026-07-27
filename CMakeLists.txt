@@ -59,6 +59,7 @@ add_library(lb_core
   src/lb/pg/replication.cpp
   src/lb/pipeline.cpp
   src/lb/pivot.cpp
+  src/lb/recovery.cpp
   src/lb/relation.cpp
   src/lb/resync.cpp
   src/lb/sink/postgres.cpp
@@ -96,6 +97,7 @@ if(LB_BUILD_TESTS)
     tests/test_drain.cpp
     tests/test_heartbeat.cpp
     tests/test_resync.cpp
+    tests/test_recovery.cpp
     tests/test_parquet.cpp
     tests/test_sigv4.cpp
     tests/test_snowflake.cpp

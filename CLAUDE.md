@@ -55,14 +55,14 @@ python3 -m venv /tmp/lbverify && /tmp/lbverify/bin/pip install pyarrow pyjwt cry
 
 Two tiers, and both matter:
 
-- **Unit** (`tests/`, ~85 cases) — a dependency-free harness in `lb_test.hpp`.
+- **Unit** (`tests/`, ~92 cases) — a dependency-free harness in `lb_test.hpp`.
   `LB_TEST(name)` registers, `LB_CHECK(expr)` asserts.
 - **Integration rigs** (`tests/integration/*.sh`) — real Postgres in Docker.
   These are where the real bugs have been found; every bug fixed so far came
   from a rig, not from unit tests.
 
 ```sh
-for r in check cdc snapshot ddl heartbeat resync; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
+for r in check cdc snapshot ddl heartbeat resync invalidation; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
 PG_VERSION=13 tests/integration/run_cdc_rig.sh ./build/lightbytes   # oldest supported
 ```
 
@@ -140,6 +140,15 @@ that the kill actually interrupted something.
   `in_transaction()` is false. Anything that reports a flush position (idle
   advance, watermark persistence) must check `Pivot::buffered_rows()` too, or the
   slot can advance past rows that exist only in memory.
+- **`pg_replication_slots`' invalidation column moved, and asking for the wrong
+  one errors rather than degrading.** `invalidation_reason` is **PG17**; PG16 has
+  `conflicting`; PG13–15 have neither and say only `wal_status = 'lost'`. This
+  was gated at PG16 and broke `status` and `doctor` outright on PG16 for as long
+  as no rig ran them — which is why the invalidation rig now does, in both the
+  healthy and the invalidated state. One shared
+  `invalidation_reason_expr()` builds the expression. Also: PG16's `conflicting`
+  is documented as being about recovery conflicts but is observably true for a
+  WAL-removal invalidation too, so do not report it as a cause.
 - **`RENAME TO` does not rename indexes, and `SET SCHEMA` takes them with it.**
   A table swap that only renames leaves the shadow's `rs_<oid>_pkey` sitting on
   the operator's table and marches the old `<table>_pkey` into whatever schema

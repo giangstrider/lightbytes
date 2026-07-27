@@ -68,6 +68,8 @@ jobs:
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_heartbeat_rig.sh ./build/lightbytes
       - name: Resync rig — rebuild one table and swap it in live (postgres:${{ matrix.pg }})
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_resync_rig.sh ./build/lightbytes
+      - name: Invalidation rig — recover from a lost slot (postgres:${{ matrix.pg }})
+        run: PG_VERSION=${{ matrix.pg }} tests/integration/run_invalidation_rig.sh ./build/lightbytes
 
   sanitize:
     strategy:

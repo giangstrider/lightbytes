@@ -30,6 +30,7 @@ PG_VERSION=17 tests/integration/run_snapshot_rig.sh ./build/lightbytes  # parall
 PG_VERSION=17 tests/integration/run_ddl_rig.sh ./build/lightbytes       # schema evolution
 PG_VERSION=17 tests/integration/run_heartbeat_rig.sh ./build/lightbytes # idle slot hygiene
 PG_VERSION=17 tests/integration/run_resync_rig.sh ./build/lightbytes    # live table swap
+PG_VERSION=17 tests/integration/run_invalidation_rig.sh ./build/lightbytes  # lost-slot recovery
 ```
 
 ## Usage

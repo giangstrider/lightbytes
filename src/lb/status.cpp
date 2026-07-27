@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include "lb/pg/conn.hpp"
+#include "lb/recovery.hpp"
 
 namespace lb {
 
@@ -37,16 +38,15 @@ std::expected<PipelineStatus, Error> read_status(const Config& cfg) {
   auto src = pg::Conn::connect(cfg.source.dsn, ErrorClass::source_connectivity);
   if (!src) return std::unexpected(src.error());
 
-  // pg_replication_slots gained invalidation_reason in PG16; older servers
-  // express the same condition through wal_status = 'lost'.
-  const bool has_invalidation_reason = src->server_version_num() >= 160000;
+  // The invalidation-reason column differs by version and asking the wrong one
+  // errors rather than degrading, so the expression comes from one shared place
+  // (recovery.hpp) — this was gated at PG16 and broke `status` outright there.
   const std::string slot_sql =
       "SELECT active, wal_status, restart_lsn::text, confirmed_flush_lsn::text, "
       "       pg_current_wal_lsn()::text, "
       "       pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint, "
       "       coalesce(pg_size_pretty(safe_wal_size), ''), " +
-      std::string(has_invalidation_reason ? "coalesce(invalidation_reason::text, '')"
-                                          : "''::text") +
+      invalidation_reason_expr(src->server_version_num()) +
       " FROM pg_replication_slots WHERE slot_name = $1";
 
   auto slot = src->query(slot_sql, {cfg.source.slot});

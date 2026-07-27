@@ -83,18 +83,11 @@ class ReplicationStream {
   Lsn flushed_lsn() const { return Lsn{flushed_lsn_.load(std::memory_order_relaxed)}; }
   Lsn received_lsn() const { return received_lsn_; }
 
-  // End-of-WAL as last reported by a server keepalive.
+  // End-of-WAL as last reported by a server keepalive. The pipeline uses this to
+  // move a quiet publication's slot forward — but only after the destination has
+  // recorded that position, never straight from here: the slot must not sit ahead
+  // of the progress row (see the idle path in pipeline.cpp).
   Lsn idle_end_of_wal() const { return idle_end_of_wal_; }
-
-  // Called by the pipeline when nothing is in flight: advances the reported
-  // flush position to the server's end-of-WAL so a quiet publication does not
-  // pin WAL that unrelated activity generated. Safe only when every received
-  // change is durable in every sink.
-  void note_idle_end_of_wal() {
-    if (idle_end_of_wal_.value > flushed_lsn_.load(std::memory_order_relaxed)) {
-      set_flushed_lsn(idle_end_of_wal_);
-    }
-  }
 
   // Sends a Standby Status Update now (also called internally on the timer).
   std::expected<void, Error> send_feedback(bool request_reply = false);

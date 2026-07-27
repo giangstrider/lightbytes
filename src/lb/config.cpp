@@ -84,6 +84,12 @@ std::expected<Config, Error> Config::load(const std::string& path) {
     if (auto v = get_string(*hb, "interval"); !v.empty()) cfg.heartbeat.interval = v;
   }
 
+  if (const auto* rec = root.get_as<toml::table>("recovery")) {
+    if (auto v = get_string(*rec, "on_slot_invalidation"); !v.empty()) {
+      cfg.recovery.on_slot_invalidation = v;
+    }
+  }
+
   return cfg;
 }
 
@@ -114,6 +120,10 @@ std::expected<void, Error> Config::validate() const {
   }
   if (auto hb = parse_duration(heartbeat.interval, "heartbeat.interval"); !hb) {
     return std::unexpected(hb.error());
+  }
+  if (recovery.on_slot_invalidation != "resnapshot" && recovery.on_slot_invalidation != "fail") {
+    return fail("recovery.on_slot_invalidation must be 'resnapshot' or 'fail', got '" +
+                recovery.on_slot_invalidation + "'");
   }
   return {};
 }

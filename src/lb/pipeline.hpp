@@ -30,6 +30,9 @@ struct PipelineStats {
   std::uint64_t rows_in = 0;
   std::uint64_t rows_applied = 0;
   Lsn watermark;
+  // Startup found the slot's WAL gone and rebuilt from a fresh one before
+  // streaming (recovery.hpp).
+  bool recovered = false;
 };
 
 struct PipelineOptions {

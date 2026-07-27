@@ -68,9 +68,11 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y libpq-dev libssl-dev libcurl4-openssl-dev libzstd-dev
       - name: Configure (${{ matrix.sanitizer }})
+        # g++ rather than the runner's default clang: std::expected is a C++23
+        # library feature that older libc++/libstdc++ pairings lack.
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=Debug
-          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_CXX_COMPILER=g++-14
           -DLB_SANITIZE=${{ matrix.sanitizer }}
       - name: Build
         run: cmake --build build -j
@@ -82,11 +84,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libpq-dev libssl-dev libcurl4-openssl-dev libzstd-dev
+        # libFuzzer is clang-only, and it has to be a clang new enough for the
+        # C++23 library (std::expected).
+        run: >
+          sudo apt-get update &&
+          sudo apt-get install -y libpq-dev libssl-dev libcurl4-openssl-dev libzstd-dev
+          clang-18 libc++-18-dev libc++abi-18-dev
       - name: Configure
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=Debug
-          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_CXX_COMPILER=clang++-18
           -DLB_FUZZ=ON -DLB_BUILD_TESTS=OFF
       - name: Build fuzz target
         run: cmake --build build -j --target fuzz_pgoutput
@@ -106,7 +113,8 @@ jobs:
         run: >
           apk add --no-cache build-base cmake git linux-headers
           libpq-dev postgresql16-dev openssl-dev openssl-libs-static zlib-static
-          curl-dev zstd-dev zstd-static
+          curl-dev curl-static zstd-dev zstd-static nghttp2-static brotli-static
+          c-ares-static libidn2-static libunistring-static libpsl-static
       - name: Configure & build static
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DLB_STATIC=ON

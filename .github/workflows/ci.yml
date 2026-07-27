@@ -85,17 +85,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        # libFuzzer is clang-only, and it has to be a clang new enough for the
-        # C++23 library (std::expected).
+        # libFuzzer is clang-only, and its prebuilt runtime is linked against
+        # libstdc++ — so we cannot switch to libc++ to get std::expected.
+        # Instead install g++-14 so clang has a libstdc++ new enough to
+        # provide it, keeping both sides on the same standard library.
         run: >
           sudo apt-get update &&
           sudo apt-get install -y libpq-dev libssl-dev libcurl4-openssl-dev libzstd-dev
-          clang-18 libc++-18-dev libc++abi-18-dev
+          clang-18 g++-14
       - name: Configure
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=Debug
           -DCMAKE_CXX_COMPILER=clang++-18
-          -DCMAKE_CXX_FLAGS=-stdlib=libc++
           -DLB_FUZZ=ON -DLB_BUILD_TESTS=OFF
       - name: Build fuzz target
         run: cmake --build build -j --target fuzz_pgoutput

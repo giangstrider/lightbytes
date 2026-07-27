@@ -25,6 +25,8 @@ struct PipelineOptions {
   // Stop once caught up to end-of-WAL with nothing in flight. Test hook.
   bool stop_when_caught_up = false;
   bool verbose = false;
+  // Pin tail sizing regardless of lag: determinism over throughput.
+  bool static_sizing = false;
 };
 
 // Runs the Pg -> Pg CDC pipeline: receiver -> parser -> pivot -> sink.

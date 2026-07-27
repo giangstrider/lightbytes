@@ -6,6 +6,7 @@
 #include <thread>
 #include <vector>
 
+#include "lb/drain.hpp"
 #include "lb/metrics.hpp"
 #include "lb/pg/replication.hpp"
 #include "lb/pgoutput/parser.hpp"
@@ -103,8 +104,15 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
   if (!started) return std::unexpected(started.error());
   stream->set_flushed_lsn(*watermark);
 
-  Pivot pivot;
+  DrainController drain;
+  if (opts.static_sizing) drain.pin_tail();
+  Pivot pivot(drain.sizing().seal);
+  auto& regime_gauge = MetricsRegistry::global().gauge("lb_drain_regime");
+  auto& seal_rows_gauge = MetricsRegistry::global().gauge("lb_seal_max_rows");
+
   std::vector<BatchPtr> pending;
+  std::size_t pending_rows = 0;
+  auto pending_since = std::chrono::steady_clock::now();
   auto last_flush_check = std::chrono::steady_clock::now();
 
   const auto apply_pending = [&]() -> std::expected<void, Error> {
@@ -122,7 +130,38 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
     // Only now may the slot advance: the data is durable in the destination.
     stream->set_flushed_lsn(applied->watermark);
     pending.clear();
+    pending_rows = 0;
+    pending_since = std::chrono::steady_clock::now();
     return {};
+  };
+
+  // Group commit: hold sealed batches until the size or linger trigger fires,
+  // so many source transactions land in one target transaction. Under drain
+  // the window widens, which is where per-PK dedup pays off most.
+  const auto maybe_apply = [&](bool force) -> std::expected<void, Error> {
+    if (pending.empty()) return {};
+    const auto& sizing = drain.sizing();
+    const bool by_size = pending_rows >= sizing.group_commit_rows;
+    const bool by_time =
+        std::chrono::steady_clock::now() - pending_since >= sizing.group_commit_linger;
+    if (force || by_size || by_time) return apply_pending();
+    return {};
+  };
+
+  // Retunes sizing from observed lag; logs and meters regime transitions.
+  const auto retune = [&](std::uint64_t lag_bytes) {
+    if (drain.observe(lag_bytes)) {
+      const auto& sizing = drain.sizing();
+      pivot.set_policy(sizing.seal);
+      regime_gauge.set(drain.regime() == Regime::drain ? 1 : 0);
+      seal_rows_gauge.set(static_cast<std::int64_t>(sizing.seal.max_rows));
+      if (opts.verbose) {
+        std::printf("regime -> %s (lag %llu MiB): seal %zu rows / group commit %zu rows\n",
+                    std::string(to_string(drain.regime())).c_str(),
+                    static_cast<unsigned long long>(lag_bytes >> 20), sizing.seal.max_rows,
+                    sizing.group_commit_rows);
+      }
+    }
   };
 
   while (!stop.load(std::memory_order_relaxed)) {
@@ -145,10 +184,16 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
           (void)rel;  // TRUNCATE apply lands with the schema-evolution work (v0.4)
         }
       }
-      for (auto& b : out->sealed) pending.push_back(std::move(b));
-      if (!pending.empty()) {
-        if (auto r = apply_pending(); !r) return std::unexpected(r.error());
+      for (auto& b : out->sealed) {
+        pending_rows += b->rows();
+        pending.push_back(std::move(b));
       }
+      // How far behind the server's end-of-WAL are we? That is the signal the
+      // whole controller keys off.
+      const auto end_of_wal =
+          std::max(stream->idle_end_of_wal().value, (*frame)->wal_end.value);
+      retune(end_of_wal > stats.watermark.value ? end_of_wal - stats.watermark.value : 0);
+      if (auto r = maybe_apply(/*force=*/false); !r) return std::unexpected(r.error());
       continue;
     }
 
@@ -157,8 +202,13 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
     if (now - last_flush_check >= std::chrono::milliseconds(50)) {
       last_flush_check = now;
       auto flushed = pivot.flush();
-      for (auto& b : flushed.sealed) pending.push_back(std::move(b));
-      if (auto r = apply_pending(); !r) return std::unexpected(r.error());
+      for (auto& b : flushed.sealed) {
+        pending_rows += b->rows();
+        pending.push_back(std::move(b));
+      }
+      // Nothing is arriving, so there is no throughput left to win by waiting:
+      // apply whatever is held rather than sitting on it.
+      if (auto r = maybe_apply(/*force=*/true); !r) return std::unexpected(r.error());
     }
 
     const bool caught_up = pending.empty() && !pivot.in_transaction();
@@ -170,14 +220,18 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
                                        stream->received_lsn().value);
       const auto lag = end_of_wal > stats.watermark.value ? end_of_wal - stats.watermark.value : 0;
       counters.slot_lag.set(static_cast<std::int64_t>(lag));
+      retune(lag);
       // Caught up = everything that existed when we started has been consumed.
       if (opts.stop_when_caught_up && end_of_wal >= catch_up_target.value) break;
     }
     if (opts.stop_after_rows > 0 && stats.rows_applied >= opts.stop_after_rows) break;
   }
 
-  auto flushed = pivot.flush();
-  for (auto& b : flushed.sealed) pending.push_back(std::move(b));
+  auto final_flush = pivot.flush();
+  for (auto& b : final_flush.sealed) {
+    pending_rows += b->rows();
+    pending.push_back(std::move(b));
+  }
   if (auto r = apply_pending(); !r) return std::unexpected(r.error());
   (void)stream->send_feedback();
 

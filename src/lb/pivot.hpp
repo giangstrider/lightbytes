@@ -40,6 +40,11 @@ class Pivot {
   // Seals everything currently open (linger timer fired, or shutdown).
   Output flush();
 
+  // The drain controller retunes sizing at runtime; a policy change applies
+  // to the next seal decision, never retroactively to an open batch.
+  void set_policy(SealPolicy policy) { policy_ = policy; }
+  const SealPolicy& policy() const { return policy_; }
+
   const RelationCache& relations() const { return relations_; }
   bool in_transaction() const { return in_txn_; }
   Lsn current_commit_lsn() const { return txn_commit_lsn_; }

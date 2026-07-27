@@ -41,6 +41,7 @@ struct Args {
   bool offline = false;
   bool verbose = false;
   bool until_caught_up = false;
+  bool static_sizing = false;
   std::uint64_t stop_after_rows = 0;
   bool resume = false;
   int workers = 0;
@@ -55,6 +56,7 @@ Args parse_args(int argc, char** argv) {
     if (std::strcmp(argv[i], "--offline") == 0) args.offline = true;
     if (std::strcmp(argv[i], "--verbose") == 0) args.verbose = true;
     if (std::strcmp(argv[i], "--until-caught-up") == 0) args.until_caught_up = true;
+    if (std::strcmp(argv[i], "--static-sizing") == 0) args.static_sizing = true;
     if (std::strcmp(argv[i], "--resume") == 0) args.resume = true;
     if (std::strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
       args.workers = static_cast<int>(std::strtol(argv[i + 1], nullptr, 10));
@@ -119,6 +121,7 @@ int cmd_run(const Args& args) {
   opts.verbose = args.verbose;
   opts.stop_when_caught_up = args.until_caught_up;
   opts.stop_after_rows = args.stop_after_rows;
+  opts.static_sizing = args.static_sizing;
 
   auto stats = lb::run_pipeline(*cfg, opts, g_stop);
   if (!stats) {

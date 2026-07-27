@@ -46,12 +46,14 @@ add_library(lb_core
   src/lb/metrics.cpp
   src/lb/batch.cpp
   src/lb/drain.cpp
+  src/lb/http.cpp
   src/lb/pg/conn.cpp
   src/lb/pg/replication.cpp
   src/lb/pipeline.cpp
   src/lb/pivot.cpp
   src/lb/relation.cpp
   src/lb/sink/postgres.cpp
+  src/lb/setup_source.cpp
   src/lb/snapshot.cpp
   src/lb/status.cpp
   src/lb/pgoutput/frame.cpp

@@ -27,6 +27,9 @@ struct PipelineOptions {
   bool verbose = false;
   // Pin tail sizing regardless of lag: determinism over throughput.
   bool static_sizing = false;
+  // Loopback admin listener; 0 disables it. 9090 would collide with
+  // Prometheus itself, hence 7644.
+  std::uint16_t admin_port = 7644;
 };
 
 // Runs the Pg -> Pg CDC pipeline: receiver -> parser -> pivot -> sink.

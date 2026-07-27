@@ -33,11 +33,12 @@ PG_VERSION=17 tests/integration/run_ddl_rig.sh ./build/lightbytes       # schema
 ## Usage
 
 ```sh
-lightbytes check --config pipeline.toml     # 11 preflights against source and sink
-lightbytes snapshot --config pipeline.toml  # parallel initial load (--resume, --workers N)
-lightbytes run --config pipeline.toml       # stream CDC
-lightbytes status --config pipeline.toml    # slot health, watermark, lag
-lightbytes doctor --config pipeline.toml    # findings with remediation
+lightbytes check --config pipeline.toml         # 11 preflights against source and sink
+lightbytes setup-source --config pipeline.toml  # create/reconcile publication (--dry-run)
+lightbytes snapshot --config pipeline.toml      # parallel initial load (--resume, --workers N)
+lightbytes run --config pipeline.toml           # stream CDC; /metrics on 127.0.0.1:7644
+lightbytes status --config pipeline.toml        # slot health, watermark, lag
+lightbytes doctor --config pipeline.toml        # findings with remediation, exit code by severity
 ```
 
 ## Documents

@@ -4,9 +4,11 @@
 #include <chrono>
 #include <cstdio>
 #include <thread>
+#include <optional>
 #include <vector>
 
 #include "lb/drain.hpp"
+#include "lb/http.hpp"
 #include "lb/metrics.hpp"
 #include "lb/pg/replication.hpp"
 #include "lb/pgoutput/parser.hpp"
@@ -111,6 +113,23 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
   }
   if (!started) return std::unexpected(started.error());
   stream->set_flushed_lsn(*watermark);
+
+  // Admin surface: /metrics and /healthz on loopback. Optional — a bind
+  // failure must never stop replication, only lose observability.
+  std::optional<AdminServer> admin;
+  if (opts.admin_port > 0) {
+    auto server = AdminServer::start(opts.admin_port, [](std::string_view path) -> std::string {
+      if (path == "/metrics") return MetricsRegistry::global().render();
+      if (path == "/healthz") return "ok\n";
+      return {};
+    });
+    if (server) {
+      admin = std::move(*server);
+      if (opts.verbose) std::printf("admin listening on 127.0.0.1:%u\n", opts.admin_port);
+    } else if (opts.verbose) {
+      std::printf("admin listener disabled: %s\n", server.error().message.c_str());
+    }
+  }
 
   DrainController drain;
   if (opts.static_sizing) drain.pin_tail();

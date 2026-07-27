@@ -10,6 +10,7 @@
 #include "lb/error.hpp"
 #include "lb/pipeline.hpp"
 #include "lb/snapshot.hpp"
+#include "lb/setup_source.hpp"
 #include "lb/status.hpp"
 #include "lb/version.hpp"
 
@@ -44,6 +45,8 @@ struct Args {
   bool verbose = false;
   bool until_caught_up = false;
   bool static_sizing = false;
+  std::uint16_t admin_port = 7644;
+  bool dry_run = false;
   std::uint64_t stop_after_rows = 0;
   bool resume = false;
   int workers = 0;
@@ -59,7 +62,11 @@ Args parse_args(int argc, char** argv) {
     if (std::strcmp(argv[i], "--verbose") == 0) args.verbose = true;
     if (std::strcmp(argv[i], "--until-caught-up") == 0) args.until_caught_up = true;
     if (std::strcmp(argv[i], "--static-sizing") == 0) args.static_sizing = true;
+    if (std::strcmp(argv[i], "--admin-port") == 0 && i + 1 < argc) {
+      args.admin_port = static_cast<std::uint16_t>(std::strtoul(argv[i + 1], nullptr, 10));
+    }
     if (std::strcmp(argv[i], "--resume") == 0) args.resume = true;
+    if (std::strcmp(argv[i], "--dry-run") == 0) args.dry_run = true;
     if (std::strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
       args.workers = static_cast<int>(std::strtol(argv[i + 1], nullptr, 10));
     }
@@ -124,6 +131,7 @@ int cmd_run(const Args& args) {
   opts.stop_when_caught_up = args.until_caught_up;
   opts.stop_after_rows = args.stop_after_rows;
   opts.static_sizing = args.static_sizing;
+  opts.admin_port = args.admin_port;
 
   auto stats = lb::run_pipeline(*cfg, opts, g_stop);
   if (!stats) {
@@ -151,6 +159,27 @@ std::expected<lb::Config, int> load_config(const Args& args) {
     return std::unexpected(lb::exit_code(ok.error().cls));
   }
   return *cfg;
+}
+
+int cmd_setup_source(const Args& args) {
+  auto cfg = load_config(args);
+  if (!cfg) return cfg.error();
+  auto result = lb::setup_source(*cfg, args.dry_run);
+  if (!result) {
+    std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(result.error().cls)).c_str(),
+                 result.error().message.c_str());
+    return lb::exit_code(result.error().cls);
+  }
+  if (result->actions.empty()) {
+    std::puts("publication already matches [tables]; nothing to do");
+    return 0;
+  }
+  for (const auto& a : result->actions) {
+    std::printf("%s %s\n     -- %s\n", a.applied ? "[applied]" : "[dry-run]", a.sql.c_str(),
+                a.reason.c_str());
+  }
+  if (result->dry_run) std::puts("\nnothing was changed (--dry-run); rerun without it to apply");
+  return 0;
 }
 
 int cmd_status(const Args& args) {
@@ -265,7 +294,10 @@ int main(int argc, char** argv) {
   if (args.command == "doctor") {
     return cmd_doctor(args);
   }
-  if (args.command == "setup-source" || args.command == "cutover") {
+  if (args.command == "setup-source") {
+    return cmd_setup_source(args);
+  }
+  if (args.command == "cutover") {
     std::fprintf(stderr, "lightbytes %s: not implemented yet (M0 harness)\n",
                  args.command.c_str());
     return lb::exit_code(lb::ErrorClass::internal);

@@ -29,6 +29,8 @@ Each of these has been run and observed passing, not merely written.
 | SigV4 | Matches AWS's published `get-vanilla` canonical request, string-to-sign, and signature. |
 | pgoutput parser under fuzzing | `fuzz_pgoutput` with **lb_core itself instrumented** (ASan+UBSan+coverage, not just the harness — linking an uninstrumented library would only catch inputs that segfault outright) and a dictionary of message tags, cell kinds and boundary lengths. **14.85M executions over 10 minutes** (24.7k/s) reaching 1,043 new coverage units, with no crash, leak or timeout artifact, and 95 MB peak RSS. CI runs a 120s slice of the same thing on every PR and uploads any reproducer it finds. |
 | Single fully static binary | `-DLB_STATIC=ON` in Alpine 3.20 produces a **6.0 MB** binary that `ldd` reports as not dynamic at all, against a < 50 MB target. Verified beyond `--version`: the 92 unit tests run from it, and the check, CDC (3 hard kills), heartbeat and invalidation rigs all pass **against the static binary itself** — a fully static musl binary runs on glibc hosts, so the artifact that ships is the one tested. It also passes live preflights from a `busybox` image containing no libpq, OpenSSL or curl at all. |
+| Canonical rendering across three engines | `run_recon_canonical_rig.sh`: one hostile fixture — trailing zeros, an integral decimal, negative zero, empty string against NULL, four-byte UTF-8, embedded tab/newline/backslash/quote, a pre-1900 date, a 1970-boundary timestamp, sub-second precision that is and is not zero — loaded into Postgres, MySQL 8.0 and ClickHouse 24.3. Every engine's `md5(row_canon)` must equal every other's **and** equal a rendering computed independently in Python from the same values, using the tool's own SQL via `--print-sql`. Agreeing with ourselves would not be evidence; three engines agreeing wrongly in the same way is exactly what a bug in our SQL generation looks like. Also pins that NFC and NFD are different values (recon compares bytes and does not normalise) and that NULL is not the empty string. Verified non-vacuous: dropping the length prefix fails it at the first phase. |
+| Data comparison against a replicated table | `run_recon_data_rig.sh` on **PG13 and PG17**: replicate 2000 rows with the real pipeline, require `recon keys` and `recon rows` to find nothing at page sizes 250 and 10000 — seven page boundaries, where a keyset bug would show as phantom differences — then damage the destination three ways (3 values changed, 2 rows deleted, 1 invented, plus a NULL swapped for an empty string) and require exactly those keys in exactly those categories. `--explain` must print NULL and `''` differently. `--where` must narrow both sides identically, `--recheck` must not forgive a difference that is really there, and re-replicating must return it to clean. Verified non-vacuous by sabotage. |
 | JSON parser | Differential against Python's `json` on twelve documents — valid and invalid — so "accepted" and "rejected" both agree with an independent implementation rather than with itself. Verified non-vacuous: loosening the trailing-content rule produced an explicit `ours=1 python=0` disagreement. Plus a deterministic stress pass (4000 random inputs, every truncation of a valid document, ~1600 single-byte mutations) that runs under ASan, and a libFuzzer target with a dictionary in CI. |
 | Schema reconciliation (R1) | `run_recon_schema_rig.sh` on **PG13 and PG17**, against live Postgres, MySQL 8.0 *and* ClickHouse 24.3 — every endpoint executed, none merely reasoned about: sixteen phases driving `inspect` and `recon schema` over a table built to hit every verdict in DESIGN §17.3 — narrowing, silent approximation, missing and destination-only columns, incompatible types, a keyless destination, a configured key override, float and JSON comparability, and cross-family Postgres/MySQL and Postgres/ClickHouse (against the exact table shape the ClickHouse sink creates, `_lb_version` and all). Every phase asserts the exit code (0/21/22) as well as the wording, and the clean phase and the drifted phases constrain each other, so neither "always identical" nor "always different" passes. Verified non-vacuous the hard way: the charset rule was deliberately broken and the rig **still passed**, because no phase compared a text key on both sides — the phase that discriminates was added in response, and the sabotage then fails both it and three unit tests. 55 unit tests cover the type matrix itself. |
 | **MySQL → Postgres, end to end** | `run_mysql_cdc_rig.sh`: `md5(source) == md5(target)` at all eight phases, after **5 SIGKILLs** and across **154 binlog files** (`max_binlog_size` at its 4096-byte floor, so the log rotates constantly — the only condition under which a position missing its file sequence misbehaves). A second table is written in lockstep and never selected: its rows must not reach the destination *and* its transactions must still be recorded as consumed. Boundary values included: the extremes of TIME's range, DATETIME at 9999-12-31, TIMESTAMP at 2038-01-19, a 60000-character TEXT, `BIGINT UNSIGNED` at its maximum, NULLs and empty strings side by side. The digest is per-column expressions on both sides — MySQL's `group_concat_max_len` defaults to 1024 and truncates **silently**, which reads as a data mismatch — plus a rendering-immune `count`/`sum` second check so a digest cannot agree for the wrong reason. |
@@ -144,29 +146,30 @@ fixes failed. See the bug table. Every job now runs on every PR.
 **v0.4 is complete** — heartbeat, `resync --table` and slot-invalidation
 recovery all shipped and rig-verified. What is next:
 
-1. **Reconciliation, phase R2** (DESIGN §17.4–§17.7). R1 shipped: `inspect` and
-   `recon schema` are rig-verified against live Postgres and MySQL on PG13 and
-   PG17. R2 is the canonical rendering and the merge-join engine — `recon keys`,
-   `recon rows`, `--explain`, and lag-versus-drift classification. Its gate is
-   the **differential canonicalisation fixture**: one hostile value set loaded
-   into all three engines, whose `md5(row_canon)` must agree with each other
-   *and* with Python. Nothing in §17.4 has been executed, and R1 already produced
-   two bugs of exactly that shape — a plausible rule about how an engine
-   represents a value, wrong, and wrong in a direction that reads as correct.
-2. **A Snowflake rig**, once an account exists. Highest-value single item —
+1. **Reconciliation, phase R3** (DESIGN §17.6). R1 and R2 shipped: schema
+   comparison, `recon keys` and `recon rows`, with the canonical rendering
+   executed against three engines and cross-checked against Python. R3 is
+   `recon metrics` — built-in aggregates and declared custom query pairs,
+   compared as result sets under the same canonical rendering. Small next to
+   R2, because the hard part is already done and paid for.
+2. **Reconciliation, phase R4** (DESIGN §17.8): CSV and Parquet endpoints in
+   core, with an external merge sort behind them so a file endpoint can produce
+   the ordered stream the join needs. The self-check rig — source against the S3
+   sink's own Parquet — is the interesting one.
+3. **A Snowflake rig**, once an account exists. Highest-value single item —
    it converts the largest block of unverified code into verified code.
-3. **Recovery hardening the rigs point at.** Two things the invalidation work
+4. **Recovery hardening the rigs point at.** Two things the invalidation work
    left standing: recovery rebuilds tables one at a time (fine for the sizes it
    is reached for, slow for a large database — the snapshot's worker pool is the
    model), and a resync has no per-partition resume, so an interrupted one starts
    its copy over. Both are bounded, known, and written down rather than fixed
    speculatively.
-4. **v0.2 leftovers**: `binary=true` + COPY BINARY, gated on a per-type
+5. **v0.2 leftovers**: `binary=true` + COPY BINARY, gated on a per-type
    differential round-trip suite (numeric, timestamps, arrays, bytea). Note
    the research finding that binary is *not* faster for narrow integer rows,
    so this wants the per-relation format heuristic (DESIGN §9) alongside it,
    not a blanket switch.
-5. **Benchmarks (v1.0)**: reproduce PeerDB's published setups so the per-core
+6. **Benchmarks (v1.0)**: reproduce PeerDB's published setups so the per-core
    and per-GB claims in DESIGN §1 are backed by numbers rather than budgets.
 
 The differential round-trip suite in item 4 and the canonicalisation fixture in

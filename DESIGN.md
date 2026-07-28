@@ -388,7 +388,7 @@ on a healthy pipeline, which is the failure mode that gets a tool muted.
 | Phase | Status | Content |
 |---|---|---|
 | **R1** | ✅ shipped | The endpoint seam (`recon/endpoint.hpp`), `describe_relation` for Postgres, MySQL and ClickHouse, `inspect` (`--list`, `--json`), and `recon schema` with the dual interchange/comparability verdicts of §17.3, name mapping, key override, column exclusion and the 0/21/22 exit codes. No data is read. 57 unit tests plus `run_recon_schema_rig.sh` on PG13 and PG17 against live Postgres, MySQL 8.0 **and** ClickHouse 24.3 — every endpoint executed, none merely reasoned about — which is what found the two bugs below. Endpoints are reachable as `--left`/`--right` URIs with no config file at all, and default to the configured pipeline's source and sink when a config exists |
-| **R2** | ⬜ not started | Canonical rendering (§17.4) and the merge-join engine (§17.5): `recon keys` and `recon rows`, `--explain`, kind-aware key ordering with the collation refusal, and lag-versus-drift classification (§17.7) — which lands here rather than later because the first real comparison is against a live pipeline. Gated on the differential canonicalisation fixture, the data rig and the collation phase |
+| **R2** | ✅ shipped | Canonical rendering (§17.4) and the merge-join engine (§17.5): `recon keys`, `recon rows`, `recon all`, `--explain`, `--where`, `--page`, `--recheck`, kind-aware key ordering, and keyset pagination that is index-served, resumable and shardable. Constant memory: only the differing keys are materialised, bounded by `--max-diffs`. Gated on `run_recon_canonical_rig.sh`, where one hostile fixture in Postgres, MySQL and ClickHouse must produce identical digests **and** match a rendering computed independently in Python; plus `run_recon_data_rig.sh` on PG13 and PG17, which replicates a table with the real pipeline, requires recon to find nothing, then damages the destination three ways and requires exactly those keys in exactly those categories. Both verified non-vacuous by sabotage. Three bugs found — see `docs/STATUS.md` |
 | **R3** | ⬜ not started | `recon metrics`: built-in aggregates and declared custom query pairs, compared as result sets under the same canonical rendering |
 | **R4** | ⬜ not started | File endpoints in core: CSV/TSV with an external merge sort, Parquet read (flat, `PLAIN`/`RLE_DICTIONARY`, snappy/zstd) reusing the writer's thrift codec, schema adoption, and `--keyless`. Self-check rig: source versus the S3 sink's own Parquet |
 | **R5** | ⬜ not started | DuckDB `dlopen`'d through its C API for xlsx, ndjson, Iceberg, Delta and SQL over files. **Gated on a spike**, not an assumption: static-musl linkage and offline extension bundling are both unverified (§17.8). `--emit-repair-sql` |
@@ -421,15 +421,15 @@ more verified than a sink against it.
 
 ## 17. Reconciliation
 
-> **Status: R1 shipped and rig-verified; R2–R5 designed, nothing built.**
-> `inspect` and `recon schema` work against Postgres, MySQL and ClickHouse, with
-> the dual verdicts of §17.3 — see the roadmap in §14 for exactly what that
-> covers. Everything about *data* comparison below is still a proposal: §17.4 in
-> particular is a set of claims about how five engines render values, no line of
-> it has been executed, and claims of that shape have been wrong here before —
-> see the `DATETIME_PRECISION` and `unchanged-toast-datum` entries in
-> `CLAUDE.md`. Read the verification plan in §17.11 as part of the design, not
-> as an afterthought to it.
+> **Status: R1 and R2 shipped and rig-verified; R3–R5 designed, nothing built.**
+> `inspect`, `recon schema`, `recon keys` and `recon rows` work against Postgres,
+> MySQL and ClickHouse. §17.4's canonical rendering is no longer a proposal: it
+> is executed by `run_recon_canonical_rig.sh` against all three engines and
+> cross-checked against Python. It also cost three bugs to get there, every one
+> of them a plausible claim about how an engine represents a value — so treat any
+> *unexecuted* line below the same way. Metrics (§17.6), file endpoints (§17.8)
+> and `--emit-repair-sql` are still designs. The verification plan in §17.11 is
+> part of the design, not an afterthought to it.
 
 ### 17.1 Why this belongs in this binary
 
@@ -711,17 +711,25 @@ drift, and a tool that cannot tell those apart gets muted within a week. Recon
 therefore reads the sink's watermark — `ISink::read_watermark()`, already there
 — and the source's current end position before it starts.
 
-Default `--on-lag recheck`: after the first pass, wait for the watermark to
-reach the source position observed at scan start, then re-fetch **only the
-differing keys** on both sides. Differences that resolve are reported as
-`transient (replication lag)`; those that persist are `drift`. The recheck is
-bounded by `--max-diffs`, so it costs a point lookup per key rather than a
-second scan, which is what makes it affordable enough to be the default.
+**What R2 shipped** is `--recheck` (and `--recheck-after <seconds>`): a second
+look, not a watermark wait. After the first pass it re-reads only the differing
+keys — bounded by `--max-diffs`, so a point lookup each rather than a second scan
+— and reports how many are still differing. A destination that was merely behind
+has caught up; one that is wrong has not.
 
-`--at-rest` refuses to run at all unless the pipeline is caught up, for anyone
-who would rather have no answer than a qualified one. A Postgres left side runs
-its whole scan inside one `REPEATABLE READ` transaction regardless, so at
-minimum one side is self-consistent.
+That is weaker than the design below and it is what the plumbing supports:
+reading the sink's watermark needs the pipeline's own config, and recon
+deliberately runs against two bare URIs with no pipeline at all. The failure mode
+worth guarding is a recheck that forgives everything, so the data rig rechecks a
+difference that is genuinely permanent and asserts it is still reported.
+
+**Still to build:** `--on-lag recheck` as a watermark wait — read the sink's
+watermark, wait for it to pass the source position observed at scan start, and
+label the resolved differences `transient (replication lag)` against `drift`.
+Plus `--at-rest`, which refuses to run unless the pipeline is caught up, for
+anyone who would rather have no answer than a qualified one. A Postgres left side
+does not yet run its scan inside one `REPEATABLE READ` transaction either, so
+neither side is currently self-consistent against a moving table.
 
 ### 17.8 File endpoints, and where DuckDB sits
 

@@ -7,6 +7,7 @@
 #include "lb/net/tls.hpp"
 #include "lb/recon/endpoints_impl.hpp"
 #include "lb/recon/native_types.hpp"
+#include "lb/recon/scan.hpp"
 
 namespace lb::recon {
 namespace {
@@ -115,7 +116,35 @@ class MysqlEndpoint final : public IEndpoint {
     return schema;
   }
 
+  std::expected<std::unique_ptr<IDigestCursor>, Error> scan(const ScanPlan& plan) override {
+    return make_keyset_cursor(EndpointKind::mysql, plan, pager());
+  }
+
+  std::expected<std::vector<std::vector<std::optional<std::string>>>, Error> fetch(
+      const ScanPlan& plan, const std::vector<std::vector<std::string>>& keys) override {
+    auto sql = build_fetch_sql(EndpointKind::mysql, plan, keys);
+    if (!sql) return std::unexpected(sql.error());
+    return pager()(*sql);
+  }
+
  private:
+  PageFn pager() {
+    return [this](const std::string& sql)
+               -> std::expected<std::vector<std::vector<std::optional<std::string>>>, Error> {
+      auto res = conn_.query(sql);
+      if (!res) return std::unexpected(res.error());
+      std::vector<std::vector<std::optional<std::string>>> out;
+      out.reserve(res->size());
+      for (std::size_t r = 0; r < res->size(); ++r) {
+        std::vector<std::optional<std::string>> row;
+        row.reserve(res->columns.size());
+        for (std::size_t c = 0; c < res->columns.size(); ++c) row.push_back(res->at(r, c));
+        out.push_back(std::move(row));
+      }
+      return out;
+    };
+  }
+
   mysql::Conn conn_;
   std::string default_ns_;
   std::string label_;
@@ -135,6 +164,12 @@ std::expected<std::unique_ptr<IEndpoint>, Error> make_mysql_endpoint(const Endpo
 
   auto conn = mysql::Conn::connect(cc, ErrorClass::source_connectivity);
   if (!conn) return std::unexpected(conn.error());
+  // Both of these are correctness, not hygiene: TIMESTAMP renders in the session
+  // zone, and MD5 hashes the bytes of whatever charset the connection is in —
+  // which the handshake takes from the server's default, not from utf8mb4.
+  for (const auto& stmt : session_setup(EndpointKind::mysql)) {
+    if (auto r = conn->exec(stmt); !r) return std::unexpected(r.error());
+  }
 
   std::string label = "MySQL";
   if (auto v = conn->query("SELECT VERSION()"); v && v->size() > 0) {

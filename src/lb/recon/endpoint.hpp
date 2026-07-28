@@ -17,6 +17,9 @@ struct Config;
 
 namespace lb::recon {
 
+struct ScanPlan;
+class IDigestCursor;
+
 // One side of a comparison (DESIGN §17.2).
 //
 // Deliberately neither ISource nor ISink. Those two stream a change log and
@@ -24,10 +27,10 @@ namespace lb::recon {
 // it must support is neither, since a CSV file is not a CDC source and the S3
 // sink is something recon has to read *back*.
 //
-// R1 declares only the schema half of the interface. `scan()`, `fetch()` and
-// `metric()` arrive with R2/R3 rather than being declared here as pure virtuals
-// nothing implements: an interface whose methods all return "not implemented" is
-// not a seam, it is a promise.
+// R1 declared the schema half; R2 adds `scan()` and `fetch()`. `metric()`
+// arrives with R3 rather than being declared here as a pure virtual nothing
+// implements: an interface whose methods all return "not implemented" is not a
+// seam, it is a promise.
 
 enum class EndpointKind : std::uint8_t {
   postgres,
@@ -148,6 +151,17 @@ class IEndpoint {
 
   virtual std::expected<std::vector<QualifiedName>, Error> list_relations() = 0;
   virtual std::expected<RelationSchema, Error> describe_relation(const QualifiedName& name) = 0;
+
+  // The ordered (key, digest) stream the comparison consumes. One row at a time,
+  // never materialised: this is what keeps a billion-row comparison O(1) in
+  // memory.
+  virtual std::expected<std::unique_ptr<IDigestCursor>, Error> scan(const ScanPlan& plan) = 0;
+
+  // Second pass: full canonical values for a bounded key set, one row per key,
+  // key columns first then value columns. Turns "this row differs" into
+  // "amount: left=10.50 right=10.5".
+  virtual std::expected<std::vector<std::vector<std::optional<std::string>>>, Error> fetch(
+      const ScanPlan& plan, const std::vector<std::vector<std::string>>& keys) = 0;
 };
 
 std::expected<std::unique_ptr<IEndpoint>, Error> make_endpoint(const EndpointSpec& spec);

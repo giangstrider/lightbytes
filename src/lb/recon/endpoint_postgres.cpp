@@ -4,6 +4,7 @@
 
 #include "lb/pg/conn.hpp"
 #include "lb/recon/endpoints_impl.hpp"
+#include "lb/recon/scan.hpp"
 #include "lb/source/pg_types.hpp"
 
 namespace lb::recon {
@@ -137,7 +138,38 @@ class PostgresEndpoint final : public IEndpoint {
     return schema;
   }
 
+  std::expected<std::unique_ptr<IDigestCursor>, Error> scan(const ScanPlan& plan) override {
+    return make_keyset_cursor(EndpointKind::postgres, plan, pager());
+  }
+
+  std::expected<std::vector<std::vector<std::optional<std::string>>>, Error> fetch(
+      const ScanPlan& plan, const std::vector<std::vector<std::string>>& keys) override {
+    auto sql = build_fetch_sql(EndpointKind::postgres, plan, keys);
+    if (!sql) return std::unexpected(sql.error());
+    return pager()(*sql);
+  }
+
  private:
+  PageFn pager() {
+    return [this](const std::string& sql)
+               -> std::expected<std::vector<std::vector<std::optional<std::string>>>, Error> {
+      auto res = conn_.query(sql);
+      if (!res) return std::unexpected(res.error());
+      std::vector<std::vector<std::optional<std::string>>> out;
+      out.reserve(static_cast<std::size_t>(res->rows()));
+      for (int r = 0; r < res->rows(); ++r) {
+        std::vector<std::optional<std::string>> row;
+        row.reserve(static_cast<std::size_t>(res->cols()));
+        for (int c = 0; c < res->cols(); ++c) {
+          row.push_back(res->is_null(r, c) ? std::nullopt
+                                           : std::optional<std::string>(res->get(r, c)));
+        }
+        out.push_back(std::move(row));
+      }
+      return out;
+    };
+  }
+
   pg::Conn conn_;
   std::string default_ns_;
 };
@@ -147,6 +179,11 @@ class PostgresEndpoint final : public IEndpoint {
 std::expected<std::unique_ptr<IEndpoint>, Error> make_postgres_endpoint(const EndpointSpec& spec) {
   auto conn = pg::Conn::connect(spec.dsn, ErrorClass::source_connectivity);
   if (!conn) return std::unexpected(conn.error());
+  // Applied before anything is read, so a canonical expression cannot be
+  // evaluated against a session the caller has not pinned.
+  for (const auto& stmt : session_setup(EndpointKind::postgres)) {
+    if (auto r = conn->query(stmt); !r) return std::unexpected(r.error());
+  }
   return std::make_unique<PostgresEndpoint>(
       std::move(*conn), spec.default_ns.empty() ? "public" : spec.default_ns);
 }

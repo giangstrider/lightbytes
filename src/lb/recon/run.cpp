@@ -1,10 +1,17 @@
 #include "lb/recon/run.hpp"
 
 #include <cstdio>
+#include <cstdlib>
+#include <map>
 #include <memory>
 #include <utility>
 
+#include <chrono>
+#include <thread>
+
+#include "lb/recon/compare.hpp"
 #include "lb/recon/endpoint.hpp"
+#include "lb/recon/scan.hpp"
 #include "lb/recon/report.hpp"
 #include "lb/recon/schema_diff.hpp"
 
@@ -99,6 +106,263 @@ int run_inspect(const Config& cfg, const Options& opts) {
   const std::string out = opts.json ? render_schema_json(*schema, (*endpoint)->describe())
                                     : render_schema(*schema, (*endpoint)->describe());
   std::fputs(out.c_str(), stdout);
+  return 0;
+}
+
+namespace {
+
+// Everything a comparison needs, resolved once: both endpoints, both schemas,
+// the schema verdict, and the two scan plans.
+struct Prepared {
+  std::unique_ptr<IEndpoint> left;
+  std::unique_ptr<IEndpoint> right;
+  SchemaDiff diff;
+  ScanPlan left_plan;
+  ScanPlan right_plan;
+  std::vector<std::string> compared_columns;  // shared order, for the explain pass
+};
+
+std::expected<Prepared, Error> prepare(const Config& cfg, const Options& opts, Mode mode) {
+  auto left_r = resolve(cfg, Side::left, opts.left_uri);
+  if (!left_r) return std::unexpected(left_r.error());
+  auto right_r = resolve(cfg, Side::right, opts.right_uri);
+  if (!right_r) return std::unexpected(right_r.error());
+
+  QualifiedName left_name =
+      left_r->relation.empty() ? QualifiedName::parse(opts.table) : left_r->relation;
+  QualifiedName right_name = right_r->relation;
+  if (right_name.empty() && !opts.right_table.empty()) {
+    right_name = QualifiedName::parse(opts.right_table);
+  }
+  const ReconTableConfig* tc = left_name.empty() ? nullptr : cfg.recon.find(left_name.to_string());
+  if (tc != nullptr && right_name.empty() && !tc->right.empty()) {
+    right_name = QualifiedName::parse(tc->right);
+  }
+  if (left_name.empty()) {
+    return std::unexpected(Error{ErrorClass::config, "--table schema.name is required"});
+  }
+  if (right_name.empty()) right_name = left_name;
+
+  Prepared p;
+  auto le = make_endpoint(left_r->spec);
+  if (!le) return std::unexpected(le.error());
+  auto re = make_endpoint(right_r->spec);
+  if (!re) return std::unexpected(re.error());
+  p.left = std::move(*le);
+  p.right = std::move(*re);
+
+  auto ls = p.left->describe_relation(left_name);
+  if (!ls) return std::unexpected(ls.error());
+  auto rs = p.right->describe_relation(right_name);
+  if (!rs) return std::unexpected(rs.error());
+
+  DiffOptions dopts;
+  dopts.case_sensitive = cfg.recon.case_sensitive;
+  dopts.json_as_text = cfg.recon.json_as_text;
+  if (tc != nullptr) {
+    dopts.exclude_columns = tc->exclude_columns;
+    dopts.key_override = tc->key;
+    dopts.have_float_tolerance = !tc->float_tolerance.empty();
+  }
+  p.diff = diff_schemas(std::move(*ls), std::move(*rs), dopts);
+
+  CanonicalOptions canon;
+  canon.json_as_text = cfg.recon.json_as_text;
+  if (tc != nullptr && !tc->float_tolerance.empty()) {
+    // "1e-9" -> nine decimal places. A digest cannot carry a tolerance, so the
+    // knob buys a rounding; §17.4 says so rather than letting the name imply
+    // something the mechanism cannot do.
+    const double tol = std::strtod(tc->float_tolerance.c_str(), nullptr);
+    int places = 0;
+    for (double v = tol; v > 0 && v < 1 && places < 30; v *= 10) ++places;
+    canon.float_places = places > 0 ? places : 9;
+  }
+
+  p.left_plan.relation = p.diff.left.name;
+  p.right_plan.relation = p.diff.right.name;
+  p.left_plan.canonical = canon;
+  p.right_plan.canonical = canon;
+  p.left_plan.page = opts.page;
+  p.right_plan.page = opts.page;
+  p.left_plan.need_row_digest = mode == Mode::rows;
+  p.right_plan.need_row_digest = mode == Mode::rows;
+  const std::string where = !opts.where.empty() ? opts.where : (tc != nullptr ? tc->where : "");
+  p.left_plan.where = where;
+  p.right_plan.where = where;
+
+  // Key columns, resolved on each side but in ONE order — the join's order. A
+  // composite key taken in different orders on the two sides joins nothing.
+  for (const auto& name : p.diff.key_columns) {
+    const ColumnInfo* lc = p.diff.left.find(name, cfg.recon.case_sensitive);
+    const ColumnInfo* rc = p.diff.right.find(name, cfg.recon.case_sensitive);
+    if (lc == nullptr || rc == nullptr) {
+      return std::unexpected(Error{ErrorClass::recon_incomparable,
+                                   "key column '" + name + "' is missing on one side"});
+    }
+    if (auto why = key_column_usable(*lc); !why.empty()) {
+      return std::unexpected(Error{ErrorClass::recon_incomparable, why});
+    }
+    p.left_plan.key_columns.push_back(*lc);
+    p.right_plan.key_columns.push_back(*rc);
+  }
+
+  if (mode == Mode::rows) {
+    for (const auto& c : p.diff.columns) {
+      if (!c.compared || c.is_key || !c.left || !c.right) continue;
+      p.left_plan.value_columns.push_back(*c.left);
+      p.right_plan.value_columns.push_back(*c.right);
+      p.compared_columns.push_back(c.name);
+    }
+  }
+  return p;
+}
+
+// Re-reads a bounded set of keys on both sides and reports which of the reported
+// differences are still there.
+//
+// This is the lag-versus-drift separation (§17.7) in the form the current
+// plumbing supports: a second look, not a watermark wait. A destination that was
+// merely behind will have caught up; one that is wrong will not. It costs a point
+// lookup per key rather than a second scan, which is what makes it affordable.
+struct Recheck {
+  std::size_t rechecked = 0;
+  std::size_t still_differing = 0;
+};
+
+std::expected<Recheck, Error> recheck_keys(Prepared& p, const std::vector<KeyTuple>& keys) {
+  Recheck out;
+  if (keys.empty()) return out;
+  auto lrows = p.left->fetch(p.left_plan, keys);
+  if (!lrows) return std::unexpected(lrows.error());
+  auto rrows = p.right->fetch(p.right_plan, keys);
+  if (!rrows) return std::unexpected(rrows.error());
+
+  const std::size_t nk = p.left_plan.key_columns.size();
+  const auto index = [nk](const std::vector<std::vector<std::optional<std::string>>>& rows) {
+    std::map<std::string, std::vector<std::optional<std::string>>> by_key;
+    for (const auto& r : rows) {
+      std::string k;
+      for (std::size_t i = 0; i < nk && i < r.size(); ++i) k += r[i].value_or("\x01") + "\x02";
+      by_key[k] = r;
+    }
+    return by_key;
+  };
+  const auto li = index(*lrows);
+  const auto ri = index(*rrows);
+
+  for (const auto& key : keys) {
+    std::string k;
+    for (const auto& v : key) k += v + "\x02";
+    ++out.rechecked;
+    const auto l = li.find(k);
+    const auto r = ri.find(k);
+    if (l == li.end() || r == ri.end()) {
+      if (l != r) ++out.still_differing;  // present on exactly one side
+      continue;
+    }
+    if (l->second != r->second) ++out.still_differing;
+  }
+  return out;
+}
+
+}  // namespace
+
+int run_data_compare(const Config& cfg, const Options& opts, Mode mode) {
+  auto prepared = prepare(cfg, opts, mode);
+  if (!prepared) {
+    report_error(prepared.error());
+    return exit_code(prepared.error().cls);
+  }
+  auto& p = *prepared;
+
+  if (p.diff.blocked() && !opts.force) {
+    std::fputs(render_diff(p.diff, p.left->describe(), p.right->describe()).c_str(), stdout);
+    std::fprintf(stderr,
+                 "\nrefusing to compare data: the schema comparison is blocked. Fix the "
+                 "findings above, or pass --force.\n");
+    return exit_code(ErrorClass::recon_incomparable);
+  }
+  if (mode == Mode::rows && p.compared_columns.empty()) {
+    std::fputs(render_diff(p.diff, p.left->describe(), p.right->describe()).c_str(), stdout);
+    std::fprintf(stderr,
+                 "\nno payload column can be compared; `recon keys` would still work.\n");
+    return exit_code(ErrorClass::recon_incomparable);
+  }
+
+  if (opts.print_sql) {
+    auto ls = build_scan_sql(p.diff.left.engine, p.left_plan, {}, opts.page);
+    auto rs = build_scan_sql(p.diff.right.engine, p.right_plan, {}, opts.page);
+    if (!ls) {
+      report_error(ls.error());
+      return exit_code(ls.error().cls);
+    }
+    if (!rs) {
+      report_error(rs.error());
+      return exit_code(rs.error().cls);
+    }
+    std::printf("-- left (%s)\n%s\n-- right (%s)\n%s\n",
+                std::string(to_string(p.diff.left.engine)).c_str(), ls->c_str(),
+                std::string(to_string(p.diff.right.engine)).c_str(), rs->c_str());
+    return 0;
+  }
+
+  auto lc = p.left->scan(p.left_plan);
+  if (!lc) {
+    report_error(lc.error());
+    return exit_code(lc.error().cls);
+  }
+  auto rc = p.right->scan(p.right_plan);
+  if (!rc) {
+    report_error(rc.error());
+    return exit_code(rc.error().cls);
+  }
+
+  auto stats = merge_compare(**lc, **rc, p.left_plan.key_columns, opts.max_diffs);
+  if (!stats) {
+    report_error(stats.error());
+    return exit_code(stats.error().cls);
+  }
+
+  // Second pass: full canonical values for the keys that differ, so the report
+  // names the column rather than only the row.
+  std::vector<ExplainedRow> explained;
+  if (opts.explain && !stats->sample_differing.empty()) {
+    auto lrows = p.left->fetch(p.left_plan, stats->sample_differing);
+    auto rrows = p.right->fetch(p.right_plan, stats->sample_differing);
+    if (lrows && rrows) {
+      explained = explain_rows(p.left_plan, p.compared_columns, stats->sample_differing, *lrows,
+                               *rrows);
+    } else {
+      std::fprintf(stderr, "note: --explain could not re-read the differing rows\n");
+    }
+  }
+
+  std::optional<std::pair<std::size_t, std::size_t>> recheck;
+  if (opts.recheck_after >= 0 && stats->differences() > 0) {
+    if (opts.recheck_after > 0) {
+      std::fprintf(stderr, "waiting %ds before the second look…\n", opts.recheck_after);
+      std::this_thread::sleep_for(std::chrono::seconds(opts.recheck_after));
+    }
+    std::vector<KeyTuple> keys = stats->sample_differing;
+    keys.insert(keys.end(), stats->sample_only_left.begin(), stats->sample_only_left.end());
+    keys.insert(keys.end(), stats->sample_only_right.begin(), stats->sample_only_right.end());
+    if (keys.size() > opts.max_diffs) keys.resize(opts.max_diffs);
+    if (auto r = recheck_keys(p, keys); r) {
+      recheck = std::make_pair(r->rechecked, r->still_differing);
+    }
+  }
+
+  const bool rows_mode = mode == Mode::rows;
+  const std::string out =
+      opts.json ? render_compare_json(*stats, p.diff, p.left->describe(), p.right->describe(),
+                                      rows_mode, p.compared_columns, explained, recheck)
+                : render_compare(*stats, p.diff, p.left->describe(), p.right->describe(),
+                                 rows_mode, p.compared_columns, explained, recheck);
+  std::fputs(out.c_str(), stdout);
+
+  if (stats->differences() > 0 || stats->duplicate_left > 0 || stats->duplicate_right > 0) {
+    return exit_code(ErrorClass::recon_mismatch);
+  }
   return 0;
 }
 

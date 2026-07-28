@@ -16,14 +16,15 @@ limitation to fix later.
 pipeline but a peer capability — compare two things, where either may be a
 database, a file or an object store: schemas (with an interchange-compatibility
 verdict across families), keys, whole-row hashes, and aggregate metrics. Design
-in [DESIGN.md §17](DESIGN.md), sequenced as R1–R5 in §14. **R1 is shipped and
-rig-verified** — `inspect` and `recon schema`, with all three endpoints
-(Postgres, MySQL, ClickHouse) executed against live servers by
-`run_recon_schema_rig.sh`. **Everything about comparing data is unbuilt**, and the
-canonical-rendering matrix in §17.4 is still a set of unverified claims about how
-five engines render values. It is the whole correctness surface of R2, and the
-false positives it can produce are a worse failure than missing a difference —
-DESIGN §15 risk 7.
+in [DESIGN.md §17](DESIGN.md), sequenced as R1–R5 in §14. **R1 and R2 are
+shipped and rig-verified**: `inspect`, `recon schema`, `recon keys`, `recon rows`
+across Postgres, MySQL and ClickHouse, all three executed against live servers.
+The canonical rendering of §17.4 is cross-checked against Python, not only
+against the engines — and it cost three bugs to get right, so treat the
+still-unexecuted parts (metrics, file endpoints) the same way. Recon's false
+positives are worse than its false negatives: a phantom difference teaches the
+operator to ignore the tool, after which it is worse than absent. DESIGN §15
+risk 7.
 
 Full architecture: [DESIGN.md](DESIGN.md). Research behind it:
 [docs/research/](docs/research/). Design Q&A log: [docs/qa/](docs/qa/).
@@ -50,6 +51,8 @@ lightbytes status        slot health, watermark, lag
 lightbytes doctor        findings with remediation; exit code by severity
 lightbytes inspect       one relation's schema (--side, --list, --json)
 lightbytes recon schema  compare two schemas; exit 21 differ, 22 incomparable
+lightbytes recon keys    membership by key, merge-joined in constant memory
+lightbytes recon rows    whole rows by digest (--explain names the columns)
 ```
 
 `inspect` and `recon schema` take `--left`/`--right` URIs and need no config file
@@ -95,7 +98,7 @@ regressed rather than that the check is optional.
 
 Two tiers, and both matter:
 
-- **Unit** (`tests/`, ~316 cases) — a dependency-free harness in `lb_test.hpp`.
+- **Unit** (`tests/`, ~334 cases) — a dependency-free harness in `lb_test.hpp`.
   `LB_TEST(name)` registers, `LB_CHECK(expr)` asserts.
 - **Integration rigs** (`tests/integration/*.sh`) — real Postgres in Docker.
   These are where the real bugs have been found; every bug fixed so far came
@@ -107,7 +110,7 @@ Two tiers, and both matter:
   put loop-ordering assertions here and end-to-end equality in a rig.
 
 ```sh
-for r in check cdc snapshot ddl heartbeat resync invalidation upgrade s3 clickhouse recon_schema; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
+for r in check cdc snapshot ddl heartbeat resync invalidation upgrade s3 clickhouse recon_schema recon_data recon_canonical; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
 PG_VERSION=13 tests/integration/run_cdc_rig.sh ./build/lightbytes   # oldest supported
 for r in cdc snapshot purge resync; do tests/integration/run_mysql_${r}_rig.sh ./build/lightbytes; done
 ```

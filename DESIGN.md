@@ -764,12 +764,25 @@ the project can currently perform. Scope is deliberately narrow — flat schemas
 naming the encoding for anything else. A recon tool that silently mis-decodes is
 worse than one that refuses.
 
-*DuckDB* covers the tail: xlsx, ndjson, Iceberg, Delta, and SQL over files. It is
+*DuckDB* covers the tail: Parquet, xlsx, ndjson, and SQL over files. It is
 `dlopen`'d through its C API — roughly 200 lines of function-pointer loading —
 rather than linked, which keeps **one artifact per platform** instead of a
 `lightbytes` and a `lightbytes-full` whose users would reliably download the
 wrong one. File formats light up when `libduckdb` is present and a clean error
 names the fix when it is not. No build-time cost, no CI cost.
+
+It is deliberately only a **reader**. Every column is cast to VARCHAR in SQL and
+the canonicalisation, digest and sort happen locally, through the same
+`local_scan` the built-in CSV reader uses. Pushing the digest down would have
+meant writing and verifying a fourth SQL dialect — a fourth column in the
+differential fixture, a fourth engine in the canonical rig — to buy throughput on
+data that was never on a wire. Two things that cost, both found by running it:
+DuckDB renders an instant in the machine's local timezone, so the session is
+pinned to UTC exactly as MySQL's is; and its CSV reader defaults
+`allow_quoted_nulls` to true, collapsing a quoted empty field to NULL — the one
+distinction a CSV can express and this tool exists to preserve — so it is opened
+with the flag off, and a rig phase requires the two CSV readers to agree on the
+same file.
 
 The honest limit: **a fully static musl binary cannot `dlopen`**, so the static
 artifact tops out at core formats. That is the right trade — the static build

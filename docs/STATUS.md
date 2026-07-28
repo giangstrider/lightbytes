@@ -29,6 +29,7 @@ Each of these has been run and observed passing, not merely written.
 | SigV4 | Matches AWS's published `get-vanilla` canonical request, string-to-sign, and signature. |
 | pgoutput parser under fuzzing | `fuzz_pgoutput` with **lb_core itself instrumented** (ASan+UBSan+coverage, not just the harness — linking an uninstrumented library would only catch inputs that segfault outright) and a dictionary of message tags, cell kinds and boundary lengths. **14.85M executions over 10 minutes** (24.7k/s) reaching 1,043 new coverage units, with no crash, leak or timeout artifact, and 95 MB peak RSS. CI runs a 120s slice of the same thing on every PR and uploads any reproducer it finds. |
 | Single fully static binary | `-DLB_STATIC=ON` in Alpine 3.20 produces a **6.0 MB** binary that `ldd` reports as not dynamic at all, against a < 50 MB target. Verified beyond `--version`: the 92 unit tests run from it, and the check, CDC (3 hard kills), heartbeat and invalidation rigs all pass **against the static binary itself** — a fully static musl binary runs on glibc hosts, so the artifact that ships is the one tested. It also passes live preflights from a `busybox` image containing no libpq, OpenSSL or curl at all. |
+| Parquet, and reader agreement | `run_recon_data_rig.sh` phases 21–23, against DuckDB 1.5.5 loaded by `dlopen`: a Parquet file built by the `duckdb` CLI — not by the code under test — must compare identical to the table it came from, one changed value must be caught and named, and, the important one, the **built-in CSV reader and DuckDB's must agree on the same file**, because an answer that depends on which URI scheme was typed is the worst property a reconciliation tool can have. Skips loudly, not silently, when DuckDB is absent. Two bugs found here: DuckDB renders an instant in the machine's local timezone (the canonicaliser refused it rather than converting, which is what surfaced it), and its CSV reader collapses a quoted empty field to NULL by default — 80 phantom differences in 400 rows. |
 | CSV against the table it came from | `run_recon_data_rig.sh` phases 13–16: export 2000 rows — embedded commas, quotes and newlines, NULL beside the empty string, decimals with trailing zeros, booleans, an instant — with `\copy … CSV HEADER`, then require the table and its own export to compare **identical**. That is what holds the C++ canonicaliser to the SQL one: two implementations of §17.4 that must agree about every value, checked against each other rather than against themselves. Then one byte is changed in one field and must be caught and named, and a NULL is swapped for an empty string and must also be caught — the distinction Postgres encodes as unquoted-versus-quoted and a naive reader collapses. |
 | Aggregate metrics | `run_recon_data_rig.sh` phases 10–12: the built-ins agree on a clean table and the sum diverges when one row is changed, while the row count — genuinely unaffected — stays `ok`, so the report is a diagnosis rather than a wall of red. Custom `[[recon.metric]]` pairs check that `tolerance:10` absorbs a difference of 5 and `tolerance:0.001` does not, which is the property that makes the knob worth having; and that an unordered `GROUP BY` compares equal, because two engines returning groups in different orders is not a difference in the data. |
 | Canonical rendering across three engines | `run_recon_canonical_rig.sh`: one hostile fixture — trailing zeros, an integral decimal, negative zero, empty string against NULL, four-byte UTF-8, embedded tab/newline/backslash/quote, a pre-1900 date, a 1970-boundary timestamp, sub-second precision that is and is not zero — loaded into Postgres, MySQL 8.0 and ClickHouse 24.3. Every engine's `md5(row_canon)` must equal every other's **and** equal a rendering computed independently in Python from the same values, using the tool's own SQL via `--print-sql`. Agreeing with ourselves would not be evidence; three engines agreeing wrongly in the same way is exactly what a bug in our SQL generation looks like. Also pins that NFC and NFD are different values (recon compares bytes and does not normalise) and that NULL is not the empty string. Verified non-vacuous: dropping the length prefix fails it at the first phase. |
@@ -148,16 +149,14 @@ fixes failed. See the bug table. Every job now runs on every PR.
 **v0.4 is complete** — heartbeat, `resync --table` and slot-invalidation
 recovery all shipped and rig-verified. What is next:
 
-1. **Finish reconciliation R4, then R5** (DESIGN §17.8). CSV shipped and is
-   rig-verified against a Postgres table's own export. Three things remain, in
-   this order: **external spill** for a file endpoint's sort (it is in memory
-   today — fine at millions of rows, not at a billion, and the design says so);
-   **Parquet read**, which reuses the writer's thrift codec and unlocks the
-   self-check of the S3 sink's own output against the source; and **`--keyless`**
-   multiset comparison, which is the common shape for CSV-against-CSV. R5's
-   DuckDB `dlopen` is last and is **gated on a spike** — static-musl linkage and
-   offline extension bundling are both still unverified, and this project does
-   not ship claims it has not executed.
+1. **Reconciliation: the two things R1–R5 left open.** A **native Parquet
+   reader**, so the fully static musl artifact — which cannot `dlopen` anything —
+   can read Parquet too, and so the S3 sink's own output can be checked against
+   the source without a third-party library in the loop. And **watermark-aware
+   lag classification**: `--recheck` is a second look, not the watermark wait
+   §17.7 describes, and `--at-rest` and the `REPEATABLE READ` scan are not built,
+   so neither side is currently self-consistent against a moving table. Also
+   still unverified: whether DuckDB static-links on musl at all.
 2. **A Snowflake rig**, once an account exists. Highest-value single item —
    it converts the largest block of unverified code into verified code.
 3. **Recovery hardening the rigs point at.** Two things the invalidation work

@@ -55,10 +55,12 @@ lightbytes recon keys    membership by key, merge-joined in constant memory
 lightbytes recon rows    whole rows by digest (--explain names the columns)
 lightbytes recon metrics count/distinct/nulls/sum/min/max, plus declared queries
 
-Endpoints: postgres, mysql, clickhouse, csv/tsv. A file endpoint has no types, so
-it adopts the other side's — `csv:///data/orders.csv` against a table Just Works.
-`--keyless` compares as multisets when neither side declares a key; file and
-keyless sorts spill to disk rather than being held in memory.
+Endpoints: postgres, mysql, clickhouse, csv/tsv built in, plus parquet, json and
+xlsx when `libduckdb` can be `dlopen`'d. A file has no types and no key concept,
+so it adopts the other side's — `parquet:///data/orders.parquet` against a table
+Just Works, and the report says what was adopted. `--keyless` compares as
+multisets; file and keyless sorts spill to disk rather than being held in memory.
+`--emit-repair-sql` prints statements and never runs them (invariant 6).
 ```
 
 `inspect` and `recon schema` take `--left`/`--right` URIs and need no config file
@@ -104,7 +106,7 @@ regressed rather than that the check is optional.
 
 Two tiers, and both matter:
 
-- **Unit** (`tests/`, ~362 cases) — a dependency-free harness in `lb_test.hpp`.
+- **Unit** (`tests/`, ~367 cases) — a dependency-free harness in `lb_test.hpp`.
   `LB_TEST(name)` registers, `LB_CHECK(expr)` asserts.
 - **Integration rigs** (`tests/integration/*.sh`) — real Postgres in Docker.
   These are where the real bugs have been found; every bug fixed so far came

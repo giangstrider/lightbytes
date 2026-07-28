@@ -46,6 +46,24 @@ struct Options {
   std::size_t explain_batch = 500;
   // `recon schema` prints only the columns that differ unless this is set.
   bool show_all_columns = false;
+
+  // Canonical-rendering overrides. These existed as struct fields from the
+  // start and were described in DESIGN §17 as command-line options; they were
+  // not actually reachable from the command line, which made the design a
+  // promise rather than a description. One of them, `--json-mode text`, is
+  // named by a runtime error message — so the error told the reader to use a
+  // flag that did not exist.
+  bool json_as_text = false;
+  int float_places = 0;        // 0 = leave the default / tolerance-derived value
+  bool keep_char_padding = false;
+  // "", "left", "right", "none" — overrides which side's types an untyped
+  // endpoint adopts.
+  std::string adopt_schema;
+  // Shard bounds as `(lo, hi]` — lo exclusive, hi inclusive, so consecutive
+  // ranges tile with no row falling in a gap. Canonical key text, comma-separated
+  // for a composite key. Key ordering is what makes these possible at all.
+  std::string resume_from;
+  std::string key_range;
 };
 
 // `recon keys` compares membership only; `recon rows` also hashes the payload.

@@ -506,10 +506,125 @@ expect_code 0 "schema --all"
 expect_out "  sku " "--all lists every column"
 expect_not_out "not shown" "--all hides nothing"
 
-# Put the destination back so any later phase starts from a known state.
+# Put the destination back so any later phase starts from a known state. The
+# value damage is undone directly; the two DELETEd rows have to come back through
+# the pipeline, because recon reads digests and cannot reinsert a row it never saw.
 dst_psql >/dev/null <<'SQL'
 UPDATE orders SET amount = amount - 0.01 WHERE id IN (11, 109, 1500, 33, 44, 55);
 DELETE FROM orders WHERE id = 99992;
 SQL
+src_psql -c "UPDATE orders SET note = note WHERE id IN (17, 1900)" >/dev/null
+"${LIGHTBYTES_BIN}" run --config "${WORKDIR}/pipe.toml" --until-caught-up >/dev/null
+recon rows --table public.orders --page 250
+expect_code 0 "destination restored before the sharding phases"
+
+
+# --- 29. the flags DESIGN promises ---------------------------------------------
+
+say "29. sharding: --key-range partitions the comparison, --resume-from continues it"
+# Both bounds go to BOTH sides. A range applied to one side only would report
+# every row in the gap as missing, which looks exactly like real drift.
+# A shard is (lo, hi] so consecutive ranges tile. Two exclusive ends would make
+# key 500 vanish from both `:500` and `500:` while each reported itself clean —
+# the quietest possible way to lose a row.
+total=0
+for range in ':500' '500:1000' '1000:1500' '1500:'; do
+  recon rows --table public.orders --key-range "${range}" --page 100
+  expect_code 0 "shard ${range} is clean"
+  n=$(printf '%s' "${OUT}" | awk '/rows left/{print $3}')
+  total=$(( total + n ))
+  printf '   shard %-11s %s rows\n' "${range}" "${n}"
+done
+[ "${total}" = 2000 ] || fail "the four shards cover ${total} rows, not 2000 — they do not tile"
+
+recon rows --table public.orders --resume-from 1900 --page 100
+expect_out "rows left             100" "--resume-from skips everything at or below the key"
+recon rows --table public.orders --key-range :0 --page 100
+expect_out "rows left             0" "an empty shard is empty, not everything"
+
+say "30. --json-mode text makes a json column comparable"
+src_psql -c "ALTER TABLE orders ADD COLUMN doc json" >/dev/null
+dst_psql -c "ALTER TABLE orders ADD COLUMN doc json" >/dev/null
+src_psql -c "UPDATE orders SET doc = ('{\"n\":' || id || '}')::json" >/dev/null
+dst_psql -c "UPDATE orders SET doc = ('{\"n\":' || id || '}')::json" >/dev/null
+recon schema --table public.orders
+expect_out "'doc' cannot be compared" "plain json is dropped by default"
+# The error tells the reader to use --json-mode text. That flag has to exist.
+recon rows --table public.orders --json-mode text --page 500
+expect_code 0 "--json-mode text compares the raw text"
+expect_out "doc" "the json column is in the compared set"
+
+say "31. --float-digits controls the rounding, and is visible in the verdict"
+src_psql -c "ALTER TABLE orders ADD COLUMN score double precision" >/dev/null
+dst_psql -c "ALTER TABLE orders ADD COLUMN score double precision" >/dev/null
+src_psql -c "UPDATE orders SET score = id + 0.00000001" >/dev/null
+dst_psql -c "UPDATE orders SET score = id + 0.00000002" >/dev/null
+# Without a digit count a float is dropped from the comparison entirely.
+recon rows --table public.orders --json-mode text --page 500
+# The data report states what it skipped and why — silence would read as
+# "everything was compared".
+expect_out "skipped score (approximate)" "a float is dropped from the comparison by default"
+# Two digits rounds the difference away; nine keeps it.
+recon rows --table public.orders --json-mode text --float-digits 2 --page 500
+expect_code 0 "--float-digits 2 rounds the difference away"
+recon rows --table public.orders --json-mode text --float-digits 9 --page 500
+expect_code 21 "--float-digits 9 keeps the difference"
+expect_out "matched, differing    2000" "every row differs at nine digits"
+
+say "32. --emit-repair-sql prints statements and applies nothing"
+dst_psql -c "DELETE FROM orders WHERE id = 123" >/dev/null
+before=$(dst_psql -c "SELECT count(*) FROM orders")
+recon rows --table public.orders --json-mode text --emit-repair-sql --page 500
+expect_code 21 "--emit-repair-sql"
+expect_out "NOTHING HAS BEEN APPLIED" "the header says so"
+expect_out "-- Missing at the destination" "the deleted row is listed"
+after=$(dst_psql -c "SELECT count(*) FROM orders")
+[ "${before}" = "${after}" ] || fail "--emit-repair-sql changed the destination (${before} -> ${after})"
+src_psql -c "UPDATE orders SET note = note WHERE id = 123" >/dev/null
+"${LIGHTBYTES_BIN}" run --config "${WORKDIR}/pipe.toml" --until-caught-up >/dev/null
+
+say "33. recon all runs schema then rows, and stops when the schema blocks"
+recon all --table public.orders --json-mode text --page 500
+expect_code 0 "recon all on a clean pair"
+expect_out "schemas match" "recon all ran the schema stage"
+expect_out "the two sides hold the same rows" "recon all ran the rows stage"
+# A payload column with an incompatible type is a WARNING — the comparison can
+# still run, it just drops that column. Only a key problem blocks, so that is
+# what this uses.
+dst_psql -c "ALTER TABLE orders DROP CONSTRAINT orders_pkey" >/dev/null
+recon all --table public.orders --json-mode text
+expect_code 22 "recon all stops at a blocked schema"
+expect_out "right side declares no key" "the blocker is named"
+expect_not_out "rows left" "the rows stage did not run"
+dst_psql -c "ALTER TABLE orders ADD PRIMARY KEY (id)" >/dev/null
+
+say "34. a composite key joins in key order"
+src_psql >/dev/null <<'SQL'
+CREATE TABLE parts (tenant text, id bigint, qty int, PRIMARY KEY (tenant, id));
+INSERT INTO parts SELECT CASE g%3 WHEN 0 THEN 'acme' WHEN 1 THEN 'beta' ELSE 'Zeta' END,
+                         g, g*2 FROM generate_series(1,600) g;
+SQL
+dst_psql >/dev/null <<'SQL'
+CREATE TABLE parts (tenant text, id bigint, qty int, PRIMARY KEY (tenant, id));
+SQL
+docker exec -i "${SRC}" psql -U lb -d app -v ON_ERROR_STOP=1 \
+  -c "\copy (SELECT * FROM parts) TO '/tmp/parts.csv' CSV" >/dev/null
+docker cp "${SRC}:/tmp/parts.csv" "${WORKDIR}/parts.csv" >/dev/null
+docker cp "${WORKDIR}/parts.csv" "${DST}:/tmp/parts.csv" >/dev/null
+docker exec -i "${DST}" psql -U lb -d target -v ON_ERROR_STOP=1 \
+  -c "\copy parts FROM '/tmp/parts.csv' CSV" >/dev/null
+PARTS_L="postgres://lb:lb@127.0.0.1:${SRC_PORT}/app#public.parts"
+PARTS_R="postgres://lb:lb@127.0.0.1:${DST_PORT}/target#public.parts"
+# The tenant values sort differently under a locale collation than under byte
+# order ('Zeta' before 'acme' only under C), and the second key column is
+# numeric — so this exercises both comparator branches at once.
+run "${LIGHTBYTES_BIN}" recon rows --left "${PARTS_L}" --right "${PARTS_R}" --page 50
+expect_code 0 "composite key, clean"
+expect_out "rows left             600" "every row was seen"
+dst_psql -c "UPDATE parts SET qty = 0 WHERE tenant = 'Zeta' AND id = 599" >/dev/null
+run "${LIGHTBYTES_BIN}" recon rows --left "${PARTS_L}" --right "${PARTS_R}" --page 50 --explain
+expect_code 21 "composite key, one row changed"
+expect_out "matched, differing    1" "exactly one composite-keyed row differs"
+expect_out "Zeta | 599" "the composite key is reported in full"
 
 say "recon data rig passed (postgres:${PG_VERSION})"

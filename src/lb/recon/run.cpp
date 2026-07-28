@@ -160,16 +160,27 @@ std::expected<Prepared, Error> prepare(const Config& cfg, const Options& opts, M
 
   DiffOptions dopts;
   dopts.case_sensitive = cfg.recon.case_sensitive;
-  dopts.json_as_text = cfg.recon.json_as_text;
+  dopts.json_as_text = cfg.recon.json_as_text || opts.json_as_text;
   if (tc != nullptr) {
     dopts.exclude_columns = tc->exclude_columns;
     dopts.key_override = tc->key;
     dopts.have_float_tolerance = !tc->float_tolerance.empty();
   }
+  if (opts.float_places > 0) dopts.have_float_tolerance = true;
   // Exactly one side having real types is the CSV-against-a-table case, and the
   // typed side is the one that knows what the values mean.
-  const bool lt = p.left->capabilities().describes_types;
-  const bool rt = p.right->capabilities().describes_types;
+  bool lt = p.left->capabilities().describes_types;
+  bool rt = p.right->capabilities().describes_types;
+  // An explicit choice overrides the automatic one, including "neither" — a
+  // caller who wants a CSV compared as raw text on both sides can say so.
+  if (opts.adopt_schema == "left") { lt = true; rt = false; }
+  else if (opts.adopt_schema == "right") { lt = false; rt = true; }
+  else if (opts.adopt_schema == "none") { lt = rt = true; }
+  else if (!opts.adopt_schema.empty()) {
+    return std::unexpected(Error{ErrorClass::config,
+                                 "--adopt-schema takes left, right or none, not '" +
+                                     opts.adopt_schema + "'"});
+  }
   if (lt && !rt) dopts.adopted_from_left = adopt_types(*ls, *rs, dopts.case_sensitive);
   if (rt && !lt) dopts.adopted_from_right = adopt_types(*rs, *ls, dopts.case_sensitive);
   // A file has no key concept at all, so it takes the other side's rather than
@@ -180,7 +191,8 @@ std::expected<Prepared, Error> prepare(const Config& cfg, const Options& opts, M
   p.diff = diff_schemas(std::move(*ls), std::move(*rs), dopts);
 
   CanonicalOptions canon;
-  canon.json_as_text = cfg.recon.json_as_text;
+  canon.json_as_text = cfg.recon.json_as_text || opts.json_as_text;
+  canon.trim_char_padding = !opts.keep_char_padding;
   if (tc != nullptr && !tc->float_tolerance.empty()) {
     // "1e-9" -> nine decimal places. A digest cannot carry a tolerance, so the
     // knob buys a rounding; §17.4 says so rather than letting the name imply
@@ -190,6 +202,9 @@ std::expected<Prepared, Error> prepare(const Config& cfg, const Options& opts, M
     for (double v = tol; v > 0 && v < 1 && places < 30; v *= 10) ++places;
     canon.float_places = places > 0 ? places : 9;
   }
+  // An explicit --float-digits wins over the tolerance-derived value: the
+  // caller has said what precision they mean.
+  if (opts.float_places > 0) canon.float_places = opts.float_places;
 
   p.left_plan.relation = p.diff.left.name;
   p.right_plan.relation = p.diff.right.name;
@@ -208,6 +223,42 @@ std::expected<Prepared, Error> prepare(const Config& cfg, const Options& opts, M
   const std::string where = !opts.where.empty() ? opts.where : (tc != nullptr ? tc->where : "");
   p.left_plan.where = where;
   p.right_plan.where = where;
+
+  // Shard bounds. Both sides get the SAME bounds — a range applied to one side
+  // only would report every row in the gap as missing, which looks exactly like
+  // real drift.
+  const auto split = [](const std::string& s) {
+    std::vector<std::string> out;
+    std::size_t at = 0;
+    while (at <= s.size()) {
+      const auto comma = s.find(',', at);
+      out.push_back(s.substr(at, comma == std::string::npos ? std::string::npos : comma - at));
+      if (comma == std::string::npos) break;
+      at = comma + 1;
+    }
+    return out;
+  };
+  if (!opts.resume_from.empty()) {
+    p.left_plan.after_key = split(opts.resume_from);
+    p.right_plan.after_key = p.left_plan.after_key;
+  }
+  if (!opts.key_range.empty()) {
+    const auto colon = opts.key_range.find(':');
+    if (colon == std::string::npos) {
+      return std::unexpected(Error{ErrorClass::config,
+                                   "--key-range takes lo:hi (either side may be empty)"});
+    }
+    const std::string lo = opts.key_range.substr(0, colon);
+    const std::string hi = opts.key_range.substr(colon + 1);
+    if (!lo.empty()) {
+      p.left_plan.after_key = split(lo);
+      p.right_plan.after_key = p.left_plan.after_key;
+    }
+    if (!hi.empty()) {
+      p.left_plan.until_key = split(hi);
+      p.right_plan.until_key = p.left_plan.until_key;
+    }
+  }
 
   if (opts.keyless) {
     // Every comparable column becomes payload, and the digest becomes the key.

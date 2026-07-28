@@ -47,6 +47,9 @@ void print_usage() {
       "                --emit-repair-sql prints statements; it never runs them\n"
       "                --out FILE writes EVERY difference (csv|ndjson); the summary\n"
       "                on stdout stays, but --max-diffs never truncates the file\n"
+      "                --resume-from K / --key-range LO:HI shard a large comparison\n"
+      "                --json-mode text, --float-digits N, --char-padding keep|trim,\n"
+      "                --adopt-schema left|right|none override the rendering\n"
       "  recon metrics count, distinct, nulls, sum/min/max, plus declared queries\n"
       "  recon all     schema, then rows\n"
       "  cutover       final consistency steps (sequence setval, checks)\n"
@@ -95,6 +98,12 @@ struct Args {
   std::size_t page = 10000;
   std::string where;
   int recheck_after = -1;
+  bool json_as_text = false;
+  int float_places = 0;
+  bool keep_char_padding = false;
+  std::string adopt_schema;
+  std::string resume_from;
+  std::string key_range;
 };
 
 Args parse_args(int argc, char** argv) {
@@ -146,6 +155,20 @@ Args parse_args(int argc, char** argv) {
     if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) args.out_path = argv[i + 1];
     if (std::strcmp(argv[i], "--out-format") == 0 && i + 1 < argc) args.out_format = argv[i + 1];
     if (std::strcmp(argv[i], "--all") == 0) args.show_all_columns = true;
+    if (std::strcmp(argv[i], "--json-mode") == 0 && i + 1 < argc) {
+      args.json_as_text = std::strcmp(argv[i + 1], "text") == 0;
+    }
+    if (std::strcmp(argv[i], "--float-digits") == 0 && i + 1 < argc) {
+      args.float_places = static_cast<int>(std::strtol(argv[i + 1], nullptr, 10));
+    }
+    if (std::strcmp(argv[i], "--char-padding") == 0 && i + 1 < argc) {
+      args.keep_char_padding = std::strcmp(argv[i + 1], "keep") == 0;
+    }
+    if (std::strcmp(argv[i], "--adopt-schema") == 0 && i + 1 < argc) {
+      args.adopt_schema = argv[i + 1];
+    }
+    if (std::strcmp(argv[i], "--resume-from") == 0 && i + 1 < argc) args.resume_from = argv[i + 1];
+    if (std::strcmp(argv[i], "--key-range") == 0 && i + 1 < argc) args.key_range = argv[i + 1];
     if (std::strcmp(argv[i], "--emit-repair-sql") == 0) {
       args.emit_repair_sql = true;
       // The repair needs per-column values, which only the second pass has.
@@ -186,6 +209,12 @@ lb::recon::Options recon_options(const Args& args) {
   o.out_path = args.out_path;
   o.out_format = args.out_format;
   o.show_all_columns = args.show_all_columns;
+  o.json_as_text = args.json_as_text;
+  o.float_places = args.float_places;
+  o.keep_char_padding = args.keep_char_padding;
+  o.adopt_schema = args.adopt_schema;
+  o.resume_from = args.resume_from;
+  o.key_range = args.key_range;
   o.emit_repair_sql = args.emit_repair_sql;
   o.spill_dir = args.spill_dir;
   o.spill_budget = args.spill_budget;

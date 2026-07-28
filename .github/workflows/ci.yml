@@ -161,7 +161,10 @@ jobs:
           -DCMAKE_CXX_COMPILER=g++-14
           -DLB_SANITIZE=${{ matrix.sanitizer }}
       - name: Build
-        run: cmake --build build -j
+        # Deliberately not a full -j. An instrumented C++23 build of this many
+        # translation units exhausts the runner and the job is killed with 143
+        # mid-compile, which reads as a sanitizer failure and is not one.
+        run: cmake --build build -j2
       - name: Test
         run: ctest --test-dir build --output-on-failure
 

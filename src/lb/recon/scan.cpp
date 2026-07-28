@@ -216,6 +216,18 @@ std::expected<std::string, Error> build_scan_sql(EndpointKind engine, const Scan
 
   std::vector<std::string> conds;
   if (!plan.where.empty()) conds.push_back("(" + plan.where + ")");
+  if (!plan.until_key.empty()) {
+    // Same terms as the ORDER BY, collation included — see the boundary comment
+    // below; an upper bound under a different collation is the same silent
+    // skip-or-repeat, at the far end.
+    std::string lhs, rhs;
+    for (std::size_t i = 0; i < plan.key_columns.size() && i < plan.until_key.size(); ++i) {
+      lhs += (lhs.empty() ? "" : ", ") + order_term(engine, plan.key_columns[i]);
+      rhs += (rhs.empty() ? "" : ", ") + quote_literal(engine, plan.until_key[i]);
+    }
+    conds.push_back(plan.key_columns.size() == 1 ? lhs + " <= " + rhs
+                                                 : "(" + lhs + ") <= (" + rhs + ")");
+  }
   if (!after_key.empty()) {
     // The page boundary must be expressed in exactly the terms the ORDER BY uses,
     // collation included. `sku > 'abc'` under the database's default collation

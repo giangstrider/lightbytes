@@ -32,6 +32,12 @@ struct ScanPlan {
   std::size_t page = 10000;
   // Resume point: canonical key text, exclusive. Empty for the whole relation.
   std::vector<std::string> after_key;
+  // Upper bound, INCLUSIVE — deliberately the complement of `after_key`, which
+  // is exclusive. Two exclusive ends do not tile: `:500` and `500:` would both
+  // omit key 500, and the row would vanish from every shard while each one
+  // reported itself clean. So a shard is `(after, until]` and consecutive
+  // ranges share their boundary value.
+  std::vector<std::string> until_key;
 
   // Compare as multisets: no key, order by the row digest itself.
   //

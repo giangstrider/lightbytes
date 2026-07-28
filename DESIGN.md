@@ -578,7 +578,7 @@ Per-kind canonical forms:
 | `boolean` | `0` / `1` |
 | `int16/32/64` | decimal, no leading zeros, `-` for negative, `0` never `-0` |
 | `decimal` | trailing zeros after the point trimmed, then a trailing `.` trimmed; `-0` → `0` |
-| `float32/64` | **not exact.** Rendered at `--float-digits` (default 15) and compared with `--float-tolerance`; a column with neither set is reported `approximate` and skipped unless `--compare-floats` |
+| `float32/64` | **not exact.** Rounded to `--float-digits` *decimal places* (or to the places implied by `[[recon.table]] float_tolerance`) and then rendered as a decimal; a column with neither set is reported `approximate` and left out of the comparison, which the report states rather than passing over in silence |
 | `date` | `YYYY-MM-DD` |
 | `time` | `HH:MM:SS[.ffffff]`, trailing zeros in the fraction trimmed |
 | `timestamp` | `YYYY-MM-DD HH:MM:SS[.ffffff]`, fraction trimmed |
@@ -695,8 +695,13 @@ sides — a total false positive with no error anywhere. Two consequences:
   fires on everything, which is how the first version of the rig passed with the
   rule deliberately broken.
 
-Key ordering also buys `--resume-from <key>` and `--key-range lo:hi` free, so a
-large comparison can be interrupted, chunked, or run in parallel shards by hand.
+Key ordering also buys `--resume-from <key>` and `--key-range lo:hi`, so a large
+comparison can be interrupted, chunked, or run in parallel shards by hand. A
+range is `(lo, hi]` — lo exclusive, hi inclusive — deliberately complementary, so
+consecutive shards tile. Two exclusive ends would make the boundary key vanish
+from both `:500` and `500:` while each shard reported itself clean, which is the
+quietest possible way to lose a row; the rig therefore asserts that four shards
+sum to the whole table rather than merely that one of them is the right size.
 
 **Endpoints that cannot order** (CSV, Parquet, anything read as a file) sort
 locally with an external merge sort against the existing `[limits] memory`

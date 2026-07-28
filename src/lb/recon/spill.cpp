@@ -1,7 +1,9 @@
 #include "lb/recon/spill.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <queue>
 #include <unistd.h>

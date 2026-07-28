@@ -1,5 +1,6 @@
 #include "lb/recon/native_types.hpp"
 
+#include <cstdint>
 #include <cstdlib>
 #include <string>
 

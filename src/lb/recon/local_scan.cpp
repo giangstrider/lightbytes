@@ -1,6 +1,7 @@
 #include "lb/recon/local_scan.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <map>
 
 #include "lb/recon/canonical_local.hpp"

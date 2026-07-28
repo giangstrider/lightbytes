@@ -1,5 +1,6 @@
 #include "lb/recon/endpoint.hpp"
 
+#include <cstdint>
 #include <cstdlib>
 
 #include "lb/config.hpp"

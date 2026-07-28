@@ -1,5 +1,6 @@
 #include "lb/recon/diff_writer.hpp"
 
+#include <cstdint>
 #include <cstdio>
 
 #include "lb/format/json.hpp"

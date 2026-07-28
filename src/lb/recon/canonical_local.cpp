@@ -1,11 +1,11 @@
 #include "lb/recon/canonical_local.hpp"
 
-#include <openssl/evp.h>
-
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <openssl/evp.h>
 
 namespace lb::recon {
 namespace {

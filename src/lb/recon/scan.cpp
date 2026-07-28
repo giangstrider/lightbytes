@@ -1,6 +1,7 @@
 #include "lb/recon/scan.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <deque>
 
 namespace lb::recon {

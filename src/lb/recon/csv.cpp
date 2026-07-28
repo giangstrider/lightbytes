@@ -1,5 +1,7 @@
 #include "lb/recon/csv.hpp"
 
+#include <cstddef>
+#include <cstdio>
 #include <utility>
 
 namespace lb::recon {

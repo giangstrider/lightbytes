@@ -1,4 +1,6 @@
 #include "lb/recon/compat.hpp"
+#include <cstdint>
+
 
 namespace lb::recon {
 namespace {

@@ -1,13 +1,13 @@
 #include "lb/recon/run.hpp"
 
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <memory>
-#include <utility>
-
-#include <chrono>
 #include <thread>
+#include <utility>
 
 #include "lb/recon/compare.hpp"
 #include "lb/recon/diff_writer.hpp"

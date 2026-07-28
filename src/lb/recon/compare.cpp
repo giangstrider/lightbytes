@@ -1,5 +1,6 @@
 #include "lb/recon/compare.hpp"
 
+#include <cstdint>
 #include <optional>
 
 namespace lb::recon {

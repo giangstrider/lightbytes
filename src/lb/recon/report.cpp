@@ -1,6 +1,7 @@
 #include "lb/recon/report.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <map>
 
 #include "lb/format/json.hpp"

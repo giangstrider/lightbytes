@@ -36,6 +36,15 @@ struct Options {
   // exact text against each engine and against Python, which is the only way to
   // check the canonical rendering against something that is not us.
   bool print_sql = false;
+  // Write every difference to a file, unbounded. The counts on stdout stay —
+  // "2 of 2,000,000" and "1,999,998 of 2,000,000" need very different responses
+  // and neither should require `wc -l` to tell apart.
+  std::string out_path;
+  std::string out_format = "csv";  // csv | ndjson
+  // Rows per value-fetch round trip when --explain is writing to a file.
+  std::size_t explain_batch = 500;
+  // `recon schema` prints only the columns that differ unless this is set.
+  bool show_all_columns = false;
 };
 
 // `recon keys` compares membership only; `recon rows` also hashes the payload.

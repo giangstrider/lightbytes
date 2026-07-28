@@ -623,11 +623,36 @@ right ──▶ SELECT key…, md5(key_canon), md5(row_canon) ORDER BY key… �
 
 The join emits five counts — `only_left`, `only_right`, `matched_identical`,
 `matched_differing`, and `duplicate_key` (a key appearing twice on one side,
-which is itself a finding) — plus a bounded sample of keys for each. `--explain`
-then runs the second pass over up to `--max-diffs` differing keys, fetching full
-canonical values from both sides and naming the columns that differ with both
-renderings. That second pass is what makes a report actionable instead of
-alarming.
+which is itself a finding) — plus a bounded sample of keys for each.
+
+**The counts are the answer to "is it broken?". They are not the answer to "fix
+it", and `--out` is.** A sample of twenty keys out of two million is not a list
+anyone can act on, and truncating it silently is the same failure as a rig that
+cannot fail. `--out <file>` writes **every** difference as the join finds it, in
+key order, streaming — `--max-diffs` bounds what is printed and never what is
+written. With `--explain` the file also carries the per-column values for every
+differing row, fetched in batches, not just for the sample. CSV by default,
+`--out-format ndjson` for anything machine-read.
+
+The counts stay on stdout regardless, because "2 of 2,000,000" and "1,999,998 of
+2,000,000" call for very different responses and neither should need `wc -l` to
+tell apart.
+
+The file is long-format — one row per fact, key columns first and named — so a
+composite key stays structured and a variable number of differing columns needs
+no reshaping:
+
+```
+id,change,column,left,right
+7,only_left,,,
+99991,only_right,,,
+11,differs,amount,12.10,12.11
+```
+
+NULL is an unquoted empty field and the empty string a quoted one, which is the
+convention Postgres' own CSV export uses and the one this project's CSV reader
+understands — losing that distinction on the way out would undo the whole point
+of §17.4's length-prefixed form.
 
 `recon keys` and `recon rows` are the same engine with a different projection:
 `keys` computes no `row_digest` and answers membership only. `recon all` runs
@@ -795,7 +820,7 @@ all, and that the `excel` extension can be bundled rather than autoloaded from
 
 ```
 lightbytes inspect  --table public.orders [--side left|right] [--json]
-lightbytes recon schema  --table public.orders
+lightbytes recon schema  --table public.orders          # only what differs; --all for the rest
 lightbytes recon keys    --table public.orders
 lightbytes recon rows    --table public.orders [--explain] [--max-diffs 100]
 lightbytes recon metrics --table public.orders

@@ -50,9 +50,11 @@ lightbytes resync        rebuild one table into a shadow and swap it in, pipelin
 lightbytes status        slot health, watermark, lag
 lightbytes doctor        findings with remediation; exit code by severity
 lightbytes inspect       one relation's schema (--side, --list, --json)
-lightbytes recon schema  compare two schemas; exit 21 differ, 22 incomparable
+lightbytes recon schema  compare two schemas (differences only; --all for the rest)
 lightbytes recon keys    membership by key, merge-joined in constant memory
 lightbytes recon rows    whole rows by digest (--explain names the columns)
+                         --out FILE writes every difference; --max-diffs only bounds
+                         what is printed, never what is written
 lightbytes recon metrics count/distinct/nulls/sum/min/max, plus declared queries
 
 Endpoints: postgres, mysql, clickhouse, csv/tsv built in, plus parquet, json and
@@ -100,7 +102,7 @@ python3 -m venv /tmp/lbverify && /tmp/lbverify/bin/pip install pyarrow pyjwt cry
 
 Two tiers, and both matter:
 
-- **Unit** (`tests/`, ~367 cases) — a dependency-free harness in `lb_test.hpp`.
+- **Unit** (`tests/`, ~374 cases) — a dependency-free harness in `lb_test.hpp`.
   `LB_TEST(name)` registers, `LB_CHECK(expr)` asserts.
 - **Integration rigs** (`tests/integration/*.sh`) — real Postgres in Docker.
   These are where the real bugs have been found; every bug fixed so far came

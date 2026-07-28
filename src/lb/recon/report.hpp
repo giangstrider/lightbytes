@@ -75,8 +75,11 @@ std::string render_compare_json(const CompareStats& stats, const SchemaDiff& dif
 std::string render_schema(const RelationSchema& schema, const std::string& endpoint_label);
 std::string render_schema_json(const RelationSchema& schema, const std::string& endpoint_label);
 
+// `show_all` prints every column. Off by default: a sixty-column table with
+// three findings buries them in fifty-seven rows that all say `identical`, and a
+// report nobody reads to the end is a report that does not work.
 std::string render_diff(const SchemaDiff& diff, const std::string& left_label,
-                        const std::string& right_label);
+                        const std::string& right_label, bool show_all = false);
 std::string render_diff_json(const SchemaDiff& diff, const std::string& left_label,
                              const std::string& right_label);
 

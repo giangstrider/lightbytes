@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "lb/recon/compare.hpp"
+#include "lb/recon/diff_writer.hpp"
 #include "lb/recon/metrics.hpp"
 #include "lb/recon/endpoint.hpp"
 #include "lb/recon/scan.hpp"
@@ -318,14 +319,14 @@ int run_data_compare(const Config& cfg, const Options& opts, Mode mode) {
   // keys" and "neither declares one" are not obstacles to it — they are the
   // reason someone reached for it.
   if (p.diff.blocked() && !opts.force && !opts.keyless) {
-    std::fputs(render_diff(p.diff, p.left->describe(), p.right->describe()).c_str(), stdout);
+    std::fputs(render_diff(p.diff, p.left->describe(), p.right->describe(), opts.show_all_columns).c_str(), stdout);
     std::fprintf(stderr,
                  "\nrefusing to compare data: the schema comparison is blocked. Fix the "
                  "findings above, or pass --force.\n");
     return exit_code(ErrorClass::recon_incomparable);
   }
   if (mode == Mode::rows && p.compared_columns.empty()) {
-    std::fputs(render_diff(p.diff, p.left->describe(), p.right->describe()).c_str(), stdout);
+    std::fputs(render_diff(p.diff, p.left->describe(), p.right->describe(), opts.show_all_columns).c_str(), stdout);
     std::fprintf(stderr,
                  "\nno payload column can be compared; `recon keys` would still work.\n");
     return exit_code(ErrorClass::recon_incomparable);
@@ -359,10 +360,75 @@ int run_data_compare(const Config& cfg, const Options& opts, Mode mode) {
     return exit_code(rc.error().cls);
   }
 
-  auto stats = merge_compare(**lc, **rc, p.left_plan.key_columns, opts.max_diffs, opts.keyless);
+  // The complete diff, streamed as the join finds it. Bounded memory: the only
+  // thing held is one batch of keys awaiting a value fetch.
+  std::unique_ptr<DiffWriter> writer;
+  std::vector<KeyTuple> pending;
+  std::uint64_t explained_rows = 0;
+  if (!opts.out_path.empty()) {
+    const auto fmt = diff_format_from_string(opts.out_format);
+    if (!fmt) {
+      std::fprintf(stderr, "unknown --out-format '%s' (csv, ndjson)\n", opts.out_format.c_str());
+      return exit_code(ErrorClass::config);
+    }
+    std::vector<std::string> key_names;
+    for (const auto& c : p.left_plan.key_columns) key_names.push_back(c.name);
+    auto w = DiffWriter::create(opts.out_path, *fmt, std::move(key_names));
+    if (!w) {
+      report_error(w.error());
+      return exit_code(w.error().cls);
+    }
+    writer = std::move(*w);
+  }
+
+  // Fetches both sides for a batch of differing keys and writes one row per
+  // column that actually differs. Batched so every differing row is covered —
+  // `--max-diffs` bounds what is printed, never what is written.
+  const auto flush_values = [&]() -> std::expected<void, Error> {
+    if (pending.empty()) return {};
+    auto lrows = p.left->fetch(p.left_plan, pending);
+    if (!lrows) return std::unexpected(lrows.error());
+    auto rrows = p.right->fetch(p.right_plan, pending);
+    if (!rrows) return std::unexpected(rrows.error());
+    const auto rows =
+        explain_rows(p.left_plan, p.compared_columns, pending, *lrows, *rrows);
+    for (const auto& row : rows) {
+      for (const auto& cell : row.cells) {
+        if (auto r = writer->value_difference(row.key, cell.column, cell.left, cell.right); !r) {
+          return std::unexpected(r.error());
+        }
+      }
+      ++explained_rows;
+    }
+    pending.clear();
+    return {};
+  };
+
+  DiffSink sink = [&](std::string_view change, const KeyTuple& key) -> std::expected<void, Error> {
+    if (change != "differs") return writer->membership(change, key);
+    if (!opts.explain) return writer->differs_unexplained(key);
+    pending.push_back(key);
+    if (pending.size() >= opts.explain_batch) return flush_values();
+    return {};
+  };
+
+  auto stats = merge_compare(**lc, **rc, p.left_plan.key_columns, opts.max_diffs, opts.keyless,
+                             writer ? &sink : nullptr);
   if (!stats) {
     report_error(stats.error());
     return exit_code(stats.error().cls);
+  }
+  if (writer) {
+    if (auto r = flush_values(); !r) {
+      report_error(r.error());
+      return exit_code(r.error().cls);
+    }
+    if (auto r = writer->finish(); !r) {
+      report_error(r.error());
+      return exit_code(r.error().cls);
+    }
+    std::fprintf(stderr, "wrote %llu row(s) to %s\n",
+                 static_cast<unsigned long long>(writer->rows_written()), opts.out_path.c_str());
   }
 
   // Second pass: full canonical values for the keys that differ, so the report
@@ -579,7 +645,7 @@ int run_schema_diff(const Config& cfg, const Options& opts) {
   const std::string out = opts.json
                               ? render_diff_json(diff, (*left_ep)->describe(),
                                                  (*right_ep)->describe())
-                              : render_diff(diff, (*left_ep)->describe(), (*right_ep)->describe());
+                              : render_diff(diff, (*left_ep)->describe(), (*right_ep)->describe(), opts.show_all_columns);
   std::fputs(out.c_str(), stdout);
 
   const int code = exit_code_for(diff);

@@ -89,12 +89,28 @@ std::string render_schema_json(const RelationSchema& schema, const std::string& 
 }
 
 std::string render_diff(const SchemaDiff& diff, const std::string& left_label,
-                        const std::string& right_label) {
-  std::vector<std::string> names, lt, rt;
+                        const std::string& right_label, bool show_all) {
+  // A column is uninteresting only when it is identical, comparable and actually
+  // being compared. Anything else — narrowed, excluded, dropped for being a
+  // float without a tolerance — is something the reader has to know.
+  const auto interesting = [](const ColumnDiff& c) {
+    return c.interchange != Interchange::identical || c.excluded || !c.compared;
+  };
+  std::vector<const ColumnDiff*> shown;
+  std::size_t hidden = 0;
   for (const auto& c : diff.columns) {
-    names.push_back(c.name);
-    lt.push_back(c.left ? c.left->native_type : "—");
-    rt.push_back(c.right ? c.right->native_type : "—");
+    if (show_all || interesting(c)) {
+      shown.push_back(&c);
+    } else {
+      ++hidden;
+    }
+  }
+
+  std::vector<std::string> names, lt, rt;
+  for (const auto* c : shown) {
+    names.push_back(c->name);
+    lt.push_back(c->left ? c->left->native_type : "—");
+    rt.push_back(c->right ? c->right->native_type : "—");
   }
   const std::size_t nw = widest(names, 6);
   const std::size_t lw = widest(lt, left_label.size() > 22 ? 22 : left_label.size());
@@ -105,18 +121,24 @@ std::string render_diff(const SchemaDiff& diff, const std::string& left_label,
   out += "right  " + diff.right.name.to_string() + "  —  " + right_label + "\n";
   out += "key    " + key_list(diff.key_columns) + "\n\n";
 
-  out += "  " + pad("column", nw) + "  " + pad("left", lw) + "  " + pad("right", rw) +
-         "  verdict\n";
-  out += "  " + std::string(nw, '-') + "  " + std::string(lw, '-') + "  " + std::string(rw, '-') +
-         "  -------\n";
-  for (std::size_t i = 0; i < diff.columns.size(); ++i) {
-    const auto& c = diff.columns[i];
+  if (!shown.empty()) {
+    out += "  " + pad("column", nw) + "  " + pad("left", lw) + "  " + pad("right", rw) +
+           "  verdict\n";
+    out += "  " + std::string(nw, '-') + "  " + std::string(lw, '-') + "  " +
+           std::string(rw, '-') + "  -------\n";
+  }
+  for (std::size_t i = 0; i < shown.size(); ++i) {
+    const auto& c = *shown[i];
     out += "  " + pad(names[i], nw) + "  " + pad(lt[i], lw) + "  " + pad(rt[i], rw) + "  " +
            verdict_text(c);
     if (c.excluded) out += "  [excluded]";
     else if (!c.compared) out += "  [not compared]";
     out += "\n";
     if (!c.note.empty()) out += "  " + std::string(nw + lw + rw + 6, ' ') + "  " + c.note + "\n";
+  }
+  if (hidden > 0) {
+    out += "  " + std::to_string(hidden) +
+           " column(s) identical and comparable, not shown (--all)\n";
   }
 
   out += "\n";

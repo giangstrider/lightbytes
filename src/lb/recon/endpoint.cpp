@@ -137,6 +137,8 @@ std::expected<std::pair<EndpointSpec, QualifiedName>, Error> EndpointSpec::parse
 
   if (*kind == EndpointKind::csv || *kind == EndpointKind::parquet ||
       *kind == EndpointKind::duckdb) {
+    // csv:///data/orders.csv — the empty authority leaves a leading slash, which
+    // is the absolute path. csv://orders.csv is relative.
     s.path = std::string(rest);
     return std::make_pair(std::move(s), std::move(relation));
   }
@@ -198,7 +200,7 @@ std::expected<std::unique_ptr<IEndpoint>, Error> make_endpoint(const EndpointSpe
     case EndpointKind::postgres: return make_postgres_endpoint(spec);
     case EndpointKind::mysql: return make_mysql_endpoint(spec);
     case EndpointKind::clickhouse: return make_clickhouse_endpoint(spec);
-    case EndpointKind::csv:
+    case EndpointKind::csv: return make_csv_endpoint(spec);
     case EndpointKind::parquet: return std::unexpected(unsupported(spec.kind, "R4"));
     case EndpointKind::duckdb:
     case EndpointKind::s3:

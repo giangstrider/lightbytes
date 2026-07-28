@@ -390,7 +390,7 @@ on a healthy pipeline, which is the failure mode that gets a tool muted.
 | **R1** | ✅ shipped | The endpoint seam (`recon/endpoint.hpp`), `describe_relation` for Postgres, MySQL and ClickHouse, `inspect` (`--list`, `--json`), and `recon schema` with the dual interchange/comparability verdicts of §17.3, name mapping, key override, column exclusion and the 0/21/22 exit codes. No data is read. 57 unit tests plus `run_recon_schema_rig.sh` on PG13 and PG17 against live Postgres, MySQL 8.0 **and** ClickHouse 24.3 — every endpoint executed, none merely reasoned about — which is what found the two bugs below. Endpoints are reachable as `--left`/`--right` URIs with no config file at all, and default to the configured pipeline's source and sink when a config exists |
 | **R2** | ✅ shipped | Canonical rendering (§17.4) and the merge-join engine (§17.5): `recon keys`, `recon rows`, `recon all`, `--explain`, `--where`, `--page`, `--recheck`, kind-aware key ordering, and keyset pagination that is index-served, resumable and shardable. Constant memory: only the differing keys are materialised, bounded by `--max-diffs`. Gated on `run_recon_canonical_rig.sh`, where one hostile fixture in Postgres, MySQL and ClickHouse must produce identical digests **and** match a rendering computed independently in Python; plus `run_recon_data_rig.sh` on PG13 and PG17, which replicates a table with the real pipeline, requires recon to find nothing, then damages the destination three ways and requires exactly those keys in exactly those categories. Both verified non-vacuous by sabotage. Three bugs found — see `docs/STATUS.md` |
 | **R3** | ✅ shipped | `recon metrics`: `count`, `distinct`, `nulls`, and `sum`/`min`/`max` on numeric columns, plus declared `[[recon.metric]]` query pairs with `exact` / `tolerance:<n>` / `pct:<n>`. Aggregates are computed in a subquery aliased back to the column's own name, so the *existing* canonical expression applies to the result unchanged rather than growing a second rendering path that could drift. Result sets are sorted locally, so an unordered `GROUP BY` on two engines is not mistaken for a difference. A custom metric requires `Capabilities::arbitrary_sql` and is reported as skipped rather than silently dropped — a check the operator believes they have and does not is the failure mode. Rig phases 10–12 |
-| **R4** | ⬜ not started | File endpoints in core: CSV/TSV with an external merge sort, Parquet read (flat, `PLAIN`/`RLE_DICTIONARY`, snappy/zstd) reusing the writer's thrift codec, schema adoption, and `--keyless`. Self-check rig: source versus the S3 sink's own Parquet |
+| **R4** | 🟧 partial | **CSV/TSV shipped.** RFC 4180 read by record rather than by line (a quoted field holds the record separator), NULL distinguished from the empty string by whether the field was quoted — which is exactly how Postgres' own export writes them — and schema adoption, because a CSV has no types and inferring them is how `00123` comes to be compared against `123`. Verified by exporting a Postgres table to CSV and requiring the table and its own export to compare identical, which is what holds the second (C++) implementation of §17.4 to the first (SQL) one. **Not done: Parquet, `--keyless`, and external spill** — a file endpoint currently sorts its `(key, digest)` pairs in memory, which is tens of bytes a row: comfortable at millions, not at a billion |
 | **R5** | ⬜ not started | DuckDB `dlopen`'d through its C API for xlsx, ndjson, Iceberg, Delta and SQL over files. **Gated on a spike**, not an assumption: static-musl linkage and offline extension bundling are both unverified (§17.8). `--emit-repair-sql` |
 
 Warehouse endpoints (Snowflake, BigQuery, Databricks) inherit the EXPERIMENTAL
@@ -736,7 +736,13 @@ neither side is currently self-consistent against a moving table.
 CSV/TSV and Parquet are **in the core binary**. Everything else is DuckDB's, and
 DuckDB is loaded at runtime rather than linked.
 
-*CSV* is a few hundred lines of RFC 4180 with an external merge sort behind it.
+*CSV* is a few hundred lines of RFC 4180. **Shipped, with one honest gap: the
+sort is in memory.** A file cannot be asked to order its own rows, so the
+endpoint reads the file, canonicalises each row and sorts the `(key, digest)`
+pairs itself — tens of bytes a row, so millions are comfortable and a billion is
+not. External spill is the next step and is not built; that is written here
+rather than left for an operator with a large file to discover.
+
 It also carries the one opinionated default worth arguing about: **a CSV has no
 types, and inferring them is how `00123` comes to be compared against `123`.**
 So columns are `string` unless the *other* side has real types, in which case
@@ -745,7 +751,7 @@ defaulting to whichever side has `describes_types`). Comparing a CSV against a
 table is the single most common reconciliation there is, and adopting the
 table's types is what makes it give the right answer by default.
 
-*Parquet* earns core inclusion twice over. The thrift codec and the footer
+*Parquet* is **not built yet**. It earns core inclusion twice over. The thrift codec and the footer
 structures are already in tree for the writer, so the read path is a decode
 loop rather than a new format; and it lets recon read the S3 sink's own output
 back and compare it against the source, which is a self-check nothing else in

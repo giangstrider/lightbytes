@@ -271,4 +271,55 @@ printf '%s' "${OUT}" | grep -E "^  by_prefix .*ok" >/dev/null \
 
 dst_psql -c "UPDATE orders SET amount = amount - 5 WHERE id = 42" >/dev/null
 
+# --- 13. CSV ------------------------------------------------------------------
+
+say "13. a table against its own CSV export must be identical"
+# This is what verifies the C++ canonicaliser against the SQL one. They are two
+# implementations of DESIGN §17.4 that must agree about every value — the same
+# shape as the snapshot/CDC DATETIME(3) bug — so it is checked against the other
+# implementation rather than against itself. The fixture carries embedded commas,
+# quotes and newlines, NULL beside the empty string, decimals with trailing
+# zeros, booleans and an instant.
+src_psql -c "ALTER DATABASE app SET timezone TO 'UTC'" >/dev/null
+docker exec -i "${SRC}" psql -U lb -d app -v ON_ERROR_STOP=1 \
+  -c "\copy (SELECT * FROM orders ORDER BY id) TO '/tmp/orders.csv' CSV HEADER" >/dev/null
+docker cp "${SRC}:/tmp/orders.csv" "${WORKDIR}/orders.csv" >/dev/null
+
+PGT="postgres://lb:lb@127.0.0.1:${SRC_PORT}/app#public.orders"
+CSVT="csv://${WORKDIR}/orders.csv"
+
+run "${LIGHTBYTES_BIN}" recon rows --left "${PGT}" --right "${CSVT}" --explain
+expect_code 0 "table against its own CSV export"
+expect_out "the two sides hold the same rows" "table against its own CSV export"
+expect_out "rows right            2000" "the CSV was read in full"
+# The file has no types of its own, so it must say where they came from rather
+# than appearing to have known them.
+expect_out "adopted" "the CSV adopted the table's types"
+
+say "14. one changed byte in the CSV is caught, and named"
+awk 'BEGIN{done=0} /^3,/ && !done {sub(/3\.30/,"3.31"); done=1} {print}' \
+  "${WORKDIR}/orders.csv" > "${WORKDIR}/o2.csv"
+cmp -s "${WORKDIR}/orders.csv" "${WORKDIR}/o2.csv" && fail "the fixture edit changed nothing"
+mv "${WORKDIR}/o2.csv" "${WORKDIR}/orders.csv"
+run "${LIGHTBYTES_BIN}" recon rows --left "${PGT}" --right "${CSVT}" --explain
+expect_code 21 "a changed CSV field"
+expect_out "matched, differing    1" "exactly one row differs"
+expect_out "amount" "--explain names the column"
+
+say "15. NULL and the empty string survive the round trip as different values"
+# Postgres writes NULL as an unquoted empty field and '' as a quoted one. A
+# reader that collapsed them would agree with a destination that had lost one.
+awk 'BEGIN{done=0} /^5,/ && !done {sub(/,,/,",\"\","); done=1} {print}' \
+  "${WORKDIR}/orders.csv" > "${WORKDIR}/o3.csv"
+cmp -s "${WORKDIR}/orders.csv" "${WORKDIR}/o3.csv" && fail "the NULL fixture edit changed nothing"
+mv "${WORKDIR}/o3.csv" "${WORKDIR}/orders.csv"
+run "${LIGHTBYTES_BIN}" recon rows --left "${PGT}" --right "${CSVT}"
+expect_code 21 "NULL swapped for the empty string in a CSV"
+expect_out "matched, differing    2" "the NULL/empty swap is a difference"
+
+say "16. keys mode works against a file too"
+run "${LIGHTBYTES_BIN}" recon keys --left "${PGT}" --right "${CSVT}"
+expect_code 0 "keys against a CSV"
+expect_out "the two sides hold the same keys" "keys against a CSV"
+
 say "recon data rig passed (postgres:${PG_VERSION})"

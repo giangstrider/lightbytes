@@ -247,6 +247,10 @@ std::string render_compare(const CompareStats& stats, const SchemaDiff& diff,
   out += "left   " + diff.left.name.to_string() + "  —  " + left_label + "\n";
   out += "right  " + diff.right.name.to_string() + "  —  " + right_label + "\n";
   out += "key    " + key_list(diff.key_columns) + "\n";
+  if (!diff.types_adopted_from.empty()) {
+    out += "types  adopted from the " + diff.types_adopted_from +
+           " side; the other endpoint declares none of its own\n";
+  }
   if (rows_mode) {
     std::string cols;
     for (const auto& c : compared_columns) cols += (cols.empty() ? "" : ", ") + c;

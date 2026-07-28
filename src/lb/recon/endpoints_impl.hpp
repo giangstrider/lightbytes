@@ -12,5 +12,6 @@ namespace lb::recon {
 std::expected<std::unique_ptr<IEndpoint>, Error> make_postgres_endpoint(const EndpointSpec& spec);
 std::expected<std::unique_ptr<IEndpoint>, Error> make_mysql_endpoint(const EndpointSpec& spec);
 std::expected<std::unique_ptr<IEndpoint>, Error> make_clickhouse_endpoint(const EndpointSpec& spec);
+std::expected<std::unique_ptr<IEndpoint>, Error> make_csv_endpoint(const EndpointSpec& spec);
 
 }  // namespace lb::recon

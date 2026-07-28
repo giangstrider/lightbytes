@@ -108,6 +108,27 @@ std::size_t SchemaDiff::compared_columns() const {
       std::count_if(columns.begin(), columns.end(), [](const ColumnDiff& c) { return c.compared; }));
 }
 
+bool adopt_types(const RelationSchema& from, RelationSchema& into, bool cs) {
+  bool adopted = false;
+  for (auto& c : into.columns) {
+    const ColumnInfo* src = find_col(from, c.name, cs);
+    if (src == nullptr) continue;
+    c.logical = src->logical;
+    c.native_type = src->native_type;
+    c.nullable = src->nullable;
+    adopted = true;
+  }
+  if (into.key_columns.empty() && !from.key_columns.empty()) {
+    into.key_columns = from.key_columns;
+    into.key_source = "adopted";
+    for (auto& c : into.columns) {
+      c.is_key = contains(into.key_columns, c.name, cs);
+    }
+    adopted = true;
+  }
+  return adopted;
+}
+
 SchemaDiff diff_schemas(RelationSchema left, RelationSchema right, const DiffOptions& opts) {
   SchemaDiff d;
   d.left = std::move(left);
@@ -332,6 +353,17 @@ SchemaDiff diff_schemas(RelationSchema left, RelationSchema right, const DiffOpt
                             "make the destination column nullable, or guarantee the source "
                             "never emits NULL"});
     }
+  }
+
+  if (opts.adopted_from_left || opts.adopted_from_right) {
+    d.types_adopted_from = opts.adopted_from_left ? "left" : "right";
+    d.findings.push_back(
+        {Severity::note,
+         std::string("column types adopted from the ") +
+             (opts.adopted_from_left ? "left" : "right") + " side",
+         "the other endpoint declares no types of its own — a CSV has none — so its "
+         "values are rendered through this schema. Nothing was inferred from the data",
+         ""});
   }
 
   if (d.compared_columns() == 0) {

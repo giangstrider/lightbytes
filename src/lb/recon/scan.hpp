@@ -32,7 +32,24 @@ struct ScanPlan {
   std::size_t page = 10000;
   // Resume point: canonical key text, exclusive. Empty for the whole relation.
   std::vector<std::string> after_key;
+
+  // Compare as multisets: no key, order by the row digest itself.
+  //
+  // This answers "do these hold the same rows?" exactly, and can name a
+  // differing row by content but never by identity — there is no identity. It
+  // is the usual shape for CSV-against-CSV, where neither side declares a key.
+  // `key_columns` then holds one synthetic string column standing for the digest,
+  // so the comparator and the merge join need no special case.
+  bool keyless = false;
+  // Where a file endpoint or a keyless scan may spill its sort. Empty means
+  // $TMPDIR.
+  std::string spill_dir;
+  std::size_t spill_budget = 0;  // 0 = the default
 };
+
+// The synthetic key column a keyless plan carries. A string, because the digest
+// is lowercase hex and byte order is what every engine's ORDER BY gives it.
+ColumnInfo keyless_key_column();
 
 struct DigestRow {
   // Canonical text, one per key column, in key order.
@@ -61,9 +78,14 @@ using PageFn = std::function<
 // shardable for free. The page boundary is a row-constructor comparison,
 // `(a, b) > (…)`, which Postgres, MySQL and ClickHouse all support and all
 // evaluate lexicographically.
+//
+// `inclusive` makes the boundary `>=` instead of `>`, for a key that is not
+// unique. Strict `>` silently drops every row that shares the last page's key —
+// invisible for a primary key and guaranteed for a keyless digest, where
+// duplicates are the whole point.
 std::expected<std::string, Error> build_scan_sql(EndpointKind engine, const ScanPlan& plan,
                                                  const std::vector<std::string>& after_key,
-                                                 std::size_t limit);
+                                                 std::size_t limit, bool inclusive = false);
 
 // `SELECT key_canon…, value_canon… FROM rel WHERE (keys) IN (…)` — the second
 // pass that turns "this row differs" into "amount: left=10.50 right=10.5".

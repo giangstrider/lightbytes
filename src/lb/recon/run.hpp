@@ -25,6 +25,11 @@ struct Options {
   std::size_t page = 10000;    // rows per round trip; memory is O(this)
   std::string where;           // shared predicate, applied verbatim to both sides
   int recheck_after = -1;      // seconds; <0 disables the second look
+  // Compare as multisets, with no key at all. Answers "the same rows?" exactly
+  // and names differing rows by content rather than by identity.
+  bool keyless = false;
+  std::string spill_dir;
+  std::size_t spill_budget = 0;
   // Print the scan SQL for both sides and stop. The differential rig runs that
   // exact text against each engine and against Python, which is the only way to
   // check the canonical rendering against something that is not us.

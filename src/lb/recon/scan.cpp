@@ -31,6 +31,14 @@ bool lexical_ordered(K kind) {
 
 }  // namespace
 
+ColumnInfo keyless_key_column() {
+  ColumnInfo c;
+  c.name = "_lb_row";
+  c.logical = LogicalType{K::string, 0, 0};
+  c.native_type = "text";
+  return c;
+}
+
 std::string key_column_usable(const ColumnInfo& col) {
   switch (col.logical.kind) {
     case K::int16:
@@ -141,10 +149,37 @@ int compare_keys(const std::vector<ColumnInfo>& key_columns, const std::vector<s
 
 std::expected<std::string, Error> build_scan_sql(EndpointKind engine, const ScanPlan& plan,
                                                  const std::vector<std::string>& after_key,
-                                                 std::size_t limit) {
+                                                 std::size_t limit, bool inclusive) {
   if (plan.key_columns.empty()) {
     return std::unexpected(Error{ErrorClass::recon_incomparable,
                                  "a scan needs a key; nothing orders the two streams otherwise"});
+  }
+
+  // Keyless: the digest IS the key, so it is selected once and used for the
+  // ordering, the page boundary and the join. No index can serve that ordering
+  // and none could — there is nothing to index on — so the engine sorts, which
+  // is inherent to the question rather than a shortcoming of the plan.
+  if (plan.keyless) {
+    std::vector<std::string> all;
+    for (const auto& v : plan.value_columns) {
+      auto e = canonical_expr(engine, v, plan.canonical);
+      if (!e) return std::unexpected(e.error());
+      all.push_back(*e);
+    }
+    if (all.empty()) {
+      return std::unexpected(Error{ErrorClass::recon_incomparable,
+                                   "a keyless comparison needs at least one comparable column"});
+    }
+    const std::string digest = md5_hex(engine, concat_canonical(engine, all));
+    std::string sql = "SELECT " + digest + " AS lb_k0, " + digest + " AS lb_digest FROM " +
+                      qualified(engine, plan.relation);
+    std::vector<std::string> kc;
+    if (!plan.where.empty()) kc.push_back("(" + plan.where + ")");
+    if (!after_key.empty()) {
+      kc.push_back(digest + (inclusive ? " >= " : " > ") + quote_literal(engine, after_key[0]));
+    }
+    for (std::size_t i = 0; i < kc.size(); ++i) sql += (i == 0 ? " WHERE " : " AND ") + kc[i];
+    return sql + " ORDER BY " + digest + " LIMIT " + std::to_string(limit);
   }
 
   std::string select;
@@ -200,8 +235,9 @@ std::expected<std::string, Error> build_scan_sql(EndpointKind engine, const Scan
     }
     // A one-element row constructor is legal everywhere but reads badly next to
     // a COLLATE, so the common case is written plainly.
-    conds.push_back(plan.key_columns.size() == 1 ? lhs + " > " + rhs
-                                                 : "(" + lhs + ") > (" + rhs + ")");
+    const char* op = inclusive ? " >= " : " > ";
+    conds.push_back(plan.key_columns.size() == 1 ? lhs + op + rhs
+                                                 : "(" + lhs + ")" + op + "(" + rhs + ")");
   }
   for (std::size_t i = 0; i < conds.size(); ++i) {
     sql += (i == 0 ? " WHERE " : " AND ") + conds[i];
@@ -279,12 +315,35 @@ class KeysetCursor final : public IDigestCursor {
 
  private:
   std::expected<void, Error> load() {
-    auto sql = build_scan_sql(engine_, plan_, last_key_, plan_.page);
-    if (!sql) return std::unexpected(sql.error());
-    auto rows = page_(*sql);
-    if (!rows) return std::unexpected(rows.error());
+    // A non-unique key needs an inclusive boundary, and then the rows already
+    // emitted at that boundary have to be skipped by count — there is nothing
+    // else to distinguish them by. `limit` grows when a page turns out to be
+    // entirely boundary rows, so a key with more duplicates than the page size
+    // makes progress instead of looping.
+    const bool inclusive = plan_.keyless;
+    std::size_t limit = plan_.page;
+    while (true) {
+      auto sql = build_scan_sql(engine_, plan_, last_key_, limit, inclusive);
+      if (!sql) return std::unexpected(sql.error());
+      auto rows = page_(*sql);
+      if (!rows) return std::unexpected(rows.error());
+      const std::size_t returned = rows->size();
+      if (auto r = absorb(*rows); !r) return std::unexpected(r.error());
+      if (!buffer_.empty()) return {};
+      if (returned < limit) {
+        exhausted_ = true;
+        return {};
+      }
+      // Every row was a duplicate of the boundary; ask for more of them.
+      limit *= 2;
+    }
+  }
+
+  std::expected<void, Error> absorb(
+      const std::vector<std::vector<std::optional<std::string>>>& rows) {
     const std::size_t nkeys = plan_.key_columns.size();
-    for (auto& r : *rows) {
+    std::size_t to_skip = plan_.keyless ? boundary_run_ : 0;
+    for (const auto& r : rows) {
       DigestRow row;
       row.key.reserve(nkeys);
       for (std::size_t i = 0; i < nkeys && i < r.size(); ++i) {
@@ -296,10 +355,28 @@ class KeysetCursor final : public IDigestCursor {
       if (plan_.need_row_digest && r.size() > nkeys) {
         row.row_digest = r[nkeys].value_or("");
       }
+      if (to_skip > 0 && !last_key_.empty() &&
+          compare_keys(plan_.key_columns, row.key, last_key_) == 0) {
+        --to_skip;
+        continue;
+      }
       buffer_.push_back(std::move(row));
     }
-    if (rows->size() < plan_.page) exhausted_ = true;
-    if (!buffer_.empty()) last_key_ = buffer_.back().key;
+    if (!buffer_.empty()) {
+      const auto& last = buffer_.back().key;
+      // How many trailing rows share the new boundary, including any carried
+      // over from the previous page.
+      std::size_t run = 0;
+      for (auto it = buffer_.rbegin(); it != buffer_.rend(); ++it) {
+        if (compare_keys(plan_.key_columns, it->key, last) != 0) break;
+        ++run;
+      }
+      if (!last_key_.empty() && compare_keys(plan_.key_columns, last, last_key_) == 0) {
+        run += boundary_run_;
+      }
+      boundary_run_ = run;
+      last_key_ = last;
+    }
     return {};
   }
 
@@ -308,6 +385,7 @@ class KeysetCursor final : public IDigestCursor {
   PageFn page_;
   std::deque<DigestRow> buffer_;
   std::vector<std::string> last_key_;
+  std::size_t boundary_run_ = 0;
   bool exhausted_ = false;
 };
 

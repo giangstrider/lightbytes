@@ -43,6 +43,7 @@ void print_usage() {
       "  recon schema  compare two schemas for interchange and comparability\n"
       "  recon keys    compare membership by key: in left not right, and back\n"
       "  recon rows    compare whole rows by digest (--explain names the columns)\n"
+      "                --keyless compares as multisets when neither side has a key\n"
       "  recon metrics count, distinct, nulls, sum/min/max, plus declared queries\n"
       "  recon all     schema, then rows\n"
       "  cutover       final consistency steps (sequence setval, checks)\n"
@@ -80,6 +81,9 @@ struct Args {
   bool force = false;
   bool explain = false;
   bool print_sql = false;
+  bool keyless = false;
+  std::string spill_dir;
+  std::size_t spill_budget = 0;
   std::size_t max_diffs = 20;
   std::size_t page = 10000;
   std::string where;
@@ -131,6 +135,11 @@ Args parse_args(int argc, char** argv) {
     if (std::strcmp(argv[i], "--force") == 0) args.force = true;
     if (std::strcmp(argv[i], "--explain") == 0) args.explain = true;
     if (std::strcmp(argv[i], "--print-sql") == 0) args.print_sql = true;
+    if (std::strcmp(argv[i], "--keyless") == 0) args.keyless = true;
+    if (std::strcmp(argv[i], "--spill-dir") == 0 && i + 1 < argc) args.spill_dir = argv[i + 1];
+    if (std::strcmp(argv[i], "--spill-budget") == 0 && i + 1 < argc) {
+      args.spill_budget = std::strtoull(argv[i + 1], nullptr, 10);
+    }
     if (std::strcmp(argv[i], "--max-diffs") == 0 && i + 1 < argc) {
       args.max_diffs = std::strtoull(argv[i + 1], nullptr, 10);
     }
@@ -158,6 +167,9 @@ lb::recon::Options recon_options(const Args& args) {
   o.force = args.force;
   o.explain = args.explain;
   o.print_sql = args.print_sql;
+  o.keyless = args.keyless;
+  o.spill_dir = args.spill_dir;
+  o.spill_budget = args.spill_budget;
   o.max_diffs = args.max_diffs;
   o.page = args.page > 0 ? args.page : 10000;
   o.where = args.where;

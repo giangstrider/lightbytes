@@ -165,6 +165,12 @@ std::expected<Prepared, Error> prepare(const Config& cfg, const Options& opts, M
     dopts.key_override = tc->key;
     dopts.have_float_tolerance = !tc->float_tolerance.empty();
   }
+  // Exactly one side having real types is the CSV-against-a-table case, and the
+  // typed side is the one that knows what the values mean.
+  const bool lt = p.left->capabilities().describes_types;
+  const bool rt = p.right->capabilities().describes_types;
+  if (lt && !rt) dopts.adopted_from_left = adopt_types(*ls, *rs, dopts.case_sensitive);
+  if (rt && !lt) dopts.adopted_from_right = adopt_types(*rs, *ls, dopts.case_sensitive);
   p.diff = diff_schemas(std::move(*ls), std::move(*rs), dopts);
 
   CanonicalOptions canon;
@@ -509,6 +515,10 @@ int run_schema_diff(const Config& cfg, const Options& opts) {
     dopts.key_override = tc->key;
     dopts.have_float_tolerance = !tc->float_tolerance.empty();
   }
+  const bool lt = (*left_ep)->capabilities().describes_types;
+  const bool rt = (*right_ep)->capabilities().describes_types;
+  if (lt && !rt) dopts.adopted_from_left = adopt_types(*ls, *rs, dopts.case_sensitive);
+  if (rt && !lt) dopts.adopted_from_right = adopt_types(*rs, *ls, dopts.case_sensitive);
 
   const SchemaDiff diff = diff_schemas(std::move(*ls), std::move(*rs), dopts);
   const std::string out = opts.json

@@ -46,6 +46,11 @@ struct SchemaDiff {
   std::vector<Finding> findings;
   // Key columns as the comparison would use them, after any override.
   std::vector<std::string> key_columns;
+  // "left" or "right" when one side had no types of its own and took the
+  // other's. Carried on the result rather than only as a finding, because the
+  // data report has to state it too: a reader who does not know the file was
+  // untyped cannot judge what the comparison actually checked.
+  std::string types_adopted_from;
 
   Severity worst() const;
   // Any column that is not `identical`, or missing on either side.
@@ -68,7 +73,20 @@ struct DiffOptions {
   // Compare JSON as raw text (`--json-mode text`), for a caller who knows their
   // writer is stable.
   bool json_as_text = false;
+  // Set by the caller when `adopt_types` ran, so the report can say the untyped
+  // side's types came from somewhere rather than appearing to be its own.
+  bool adopted_from_left = false;
+  bool adopted_from_right = false;
 };
+
+// Copies column types and, if absent, the key from a typed schema onto an
+// untyped one.
+//
+// A CSV has no types, and inferring them is how `00123` comes to be compared
+// against `123`. Adopting the other side's is what makes CSV-against-a-table —
+// the most common reconciliation there is — give the right answer without being
+// configured. Returns true if anything was adopted, so the report can say so.
+bool adopt_types(const RelationSchema& from, RelationSchema& into, bool case_sensitive);
 
 SchemaDiff diff_schemas(RelationSchema left, RelationSchema right, const DiffOptions& opts);
 

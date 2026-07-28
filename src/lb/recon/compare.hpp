@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -57,9 +58,19 @@ struct CompareStats {
 // false positive, with no error anywhere and a report that looks like a
 // catastrophe at the destination. Detecting the disagreement directly converts
 // it into a loud, specific error instead.
+// Called for every difference, in key order, as the join finds it.
+//
+// The samples in CompareStats are for the summary on stdout and are bounded; a
+// caller that wants the complete set — which is the only kind an operator can
+// act on — passes this. The join already sees every difference, so streaming
+// them out costs nothing and stays O(1) in memory.
+using DiffSink = std::function<std::expected<void, Error>(std::string_view change,
+                                                          const KeyTuple& key)>;
+
 std::expected<CompareStats, Error> merge_compare(IDigestCursor& left, IDigestCursor& right,
                                                  const std::vector<ColumnInfo>& key_columns,
                                                  std::size_t max_samples,
-                                                 bool duplicates_expected = false);
+                                                 bool duplicates_expected = false,
+                                                 const DiffSink* sink = nullptr);
 
 }  // namespace lb::recon

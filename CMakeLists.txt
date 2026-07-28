@@ -105,6 +105,7 @@ add_library(lb_core
   src/lb/recon/compat.cpp
   src/lb/recon/endpoint.cpp
   src/lb/recon/endpoint_clickhouse.cpp
+  src/lb/recon/diff_writer.cpp
   src/lb/recon/duckdb_api.cpp
   src/lb/recon/endpoint_csv.cpp
   src/lb/recon/endpoint_duckdb.cpp
@@ -212,6 +213,7 @@ if(LB_BUILD_TESTS)
     tests/test_recon_compat.cpp
     tests/test_recon_native_types.cpp
     tests/test_recon_csv.cpp
+    tests/test_recon_diff_writer.cpp
     tests/test_recon_duckdb.cpp
     tests/test_recon_metrics.cpp
     tests/test_recon_scan.cpp

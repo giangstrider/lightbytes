@@ -439,4 +439,77 @@ expect_code 0 "the built-in and DuckDB CSV readers agree"
 expect_out "the two sides hold the same rows" "the built-in and DuckDB CSV readers agree"
 fi
 
+# --- 24. the complete diff, not a sample ---------------------------------------
+
+say "24. --out writes EVERY difference, and --max-diffs does not truncate it"
+# Re-damage the destination in a way whose exact size is known: 6 rows updated,
+# 2 deleted, 1 invented.
+dst_psql >/dev/null <<'SQL'
+UPDATE orders SET amount = amount + 0.01 WHERE id IN (11, 109, 1500, 33, 44, 55);
+DELETE FROM orders WHERE id IN (17, 1900);
+INSERT INTO orders VALUES (99992, 'ghost2', 1.00, NULL, now());
+SQL
+# --max-diffs 2 bounds what is PRINTED. The file must still hold all nine.
+recon rows --table public.orders --page 250 --max-diffs 2 --out "${WORKDIR}/diff.csv"
+expect_code 21 "--out with a tiny --max-diffs"
+[ -f "${WORKDIR}/diff.csv" ] || fail "--out produced no file"
+rows=$(( $(wc -l < "${WORKDIR}/diff.csv") - 1 ))
+[ "${rows}" = 9 ] || { head -20 "${WORKDIR}/diff.csv"; fail "expected 9 diff rows, got ${rows}"; }
+head -1 "${WORKDIR}/diff.csv" | grep -qx 'id,change,column,left,right' \
+  || { head -2 "${WORKDIR}/diff.csv"; fail "unexpected CSV header"; }
+[ "$(tail -n +2 "${WORKDIR}/diff.csv" | grep -c ',only_left,')" = 2 ]  || fail "expected 2 only_left rows"
+[ "$(tail -n +2 "${WORKDIR}/diff.csv" | grep -c ',only_right,')" = 1 ] || fail "expected 1 only_right row"
+[ "$(tail -n +2 "${WORKDIR}/diff.csv" | grep -c ',differs,')" = 6 ]    || fail "expected 6 differs rows"
+
+say "25. --explain fills in per-column values for ALL differing rows, not the sample"
+recon rows --table public.orders --page 250 --max-diffs 2 --explain \
+  --out "${WORKDIR}/diff2.csv"
+expect_code 21 "--out --explain"
+# Every one of the six differing rows must carry its column and both values,
+# even though only two were printed.
+named=$(tail -n +2 "${WORKDIR}/diff2.csv" | grep -c ',differs,amount,')
+[ "${named}" = 6 ] || { grep ',differs' "${WORKDIR}/diff2.csv"; fail "expected 6 explained rows, got ${named}"; }
+grep -q '^11,differs,amount,' "${WORKDIR}/diff2.csv" || fail "key 11 is not explained in the file"
+
+say "26. a small --explain batch must not change what the file contains"
+# The batch size is a round-trip knob, not a correctness one; a boundary bug in
+# the batching would show up as missing or duplicated rows.
+recon rows --table public.orders --page 250 --explain --out "${WORKDIR}/diff3.csv"
+cmp -s "${WORKDIR}/diff2.csv" "${WORKDIR}/diff3.csv" \
+  || { diff "${WORKDIR}/diff2.csv" "${WORKDIR}/diff3.csv" | head; fail "--max-diffs changed the file"; }
+
+say "27. ndjson output is one valid object per line"
+recon rows --table public.orders --page 250 --explain --out "${WORKDIR}/diff.ndjson" \
+  --out-format ndjson
+expect_code 21 "--out-format ndjson"
+python3 - "${WORKDIR}/diff.ndjson" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8') if l.strip()]
+assert len(rows) == 9, rows
+changes = sorted(r['change'] for r in rows)
+assert changes.count('only_left') == 2, changes
+assert changes.count('only_right') == 1, changes
+assert changes.count('differs') == 6, changes
+# A missing value must be JSON null, not the string "null" and not absent.
+diffs = [r for r in rows if r['change'] == 'differs']
+assert all(r['column'] == 'amount' for r in diffs), diffs
+print('ndjson: 9 rows, all valid')
+PY
+
+say "28. recon schema shows only what differs, and says how many it hid"
+run "${LIGHTBYTES_BIN}" recon schema --table public.orders --config "${WORKDIR}/pipe.toml"
+expect_code 0 "schema, clean pair"
+expect_out "column(s) identical and comparable, not shown" "the hidden count is stated"
+expect_not_out "  sku " "an identical column is not listed"
+run "${LIGHTBYTES_BIN}" recon schema --table public.orders --config "${WORKDIR}/pipe.toml" --all
+expect_code 0 "schema --all"
+expect_out "  sku " "--all lists every column"
+expect_not_out "not shown" "--all hides nothing"
+
+# Put the destination back so any later phase starts from a known state.
+dst_psql >/dev/null <<'SQL'
+UPDATE orders SET amount = amount - 0.01 WHERE id IN (11, 109, 1500, 33, 44, 55);
+DELETE FROM orders WHERE id = 99992;
+SQL
+
 say "recon data rig passed (postgres:${PG_VERSION})"

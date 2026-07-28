@@ -67,7 +67,7 @@ std::expected<CompareStats, Error> merge_compare(IDigestCursor& left_cursor,
                                                  IDigestCursor& right_cursor,
                                                  const std::vector<ColumnInfo>& key_columns,
                                                  std::size_t max_samples,
-                                                 bool duplicates_expected) {
+                                                 bool duplicates_expected, const DiffSink* sink) {
   CompareStats st;
   st.duplicates_expected = duplicates_expected;
   Side left(left_cursor, key_columns, "left");
@@ -80,12 +80,18 @@ std::expected<CompareStats, Error> merge_compare(IDigestCursor& left_cursor,
     if (right.done()) {
       ++st.only_left;
       sample(st.sample_only_left, left.row().key, max_samples);
+      if (sink != nullptr) {
+        if (auto r = (*sink)("only_left", left.row().key); !r) return std::unexpected(r.error());
+      }
       if (auto r = left.advance(); !r) return std::unexpected(r.error());
       continue;
     }
     if (left.done()) {
       ++st.only_right;
       sample(st.sample_only_right, right.row().key, max_samples);
+      if (sink != nullptr) {
+        if (auto r = (*sink)("only_right", right.row().key); !r) return std::unexpected(r.error());
+      }
       if (auto r = right.advance(); !r) return std::unexpected(r.error());
       continue;
     }
@@ -94,10 +100,16 @@ std::expected<CompareStats, Error> merge_compare(IDigestCursor& left_cursor,
     if (c < 0) {
       ++st.only_left;
       sample(st.sample_only_left, left.row().key, max_samples);
+      if (sink != nullptr) {
+        if (auto r = (*sink)("only_left", left.row().key); !r) return std::unexpected(r.error());
+      }
       if (auto r = left.advance(); !r) return std::unexpected(r.error());
     } else if (c > 0) {
       ++st.only_right;
       sample(st.sample_only_right, right.row().key, max_samples);
+      if (sink != nullptr) {
+        if (auto r = (*sink)("only_right", right.row().key); !r) return std::unexpected(r.error());
+      }
       if (auto r = right.advance(); !r) return std::unexpected(r.error());
     } else {
       // `recon keys` requests no digest, so both are empty and every matched key
@@ -107,6 +119,9 @@ std::expected<CompareStats, Error> merge_compare(IDigestCursor& left_cursor,
       } else {
         ++st.matched_differing;
         sample(st.sample_differing, left.row().key, max_samples);
+        if (sink != nullptr) {
+          if (auto r = (*sink)("differs", left.row().key); !r) return std::unexpected(r.error());
+        }
       }
       if (auto r = left.advance(); !r) return std::unexpected(r.error());
       if (auto r = right.advance(); !r) return std::unexpected(r.error());

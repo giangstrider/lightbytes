@@ -40,5 +40,6 @@ enum class Mode { keys, rows };
 int run_inspect(const Config& cfg, const Options& opts);
 int run_schema_diff(const Config& cfg, const Options& opts);
 int run_data_compare(const Config& cfg, const Options& opts, Mode mode);
+int run_metrics(const Config& cfg, const Options& opts);
 
 }  // namespace lb::recon

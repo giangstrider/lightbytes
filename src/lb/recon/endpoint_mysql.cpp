@@ -127,6 +127,11 @@ class MysqlEndpoint final : public IEndpoint {
     return pager()(*sql);
   }
 
+  std::expected<std::vector<std::vector<std::optional<std::string>>>, Error> query_rows(
+      const std::string& sql) override {
+    return pager()(sql);
+  }
+
  private:
   PageFn pager() {
     return [this](const std::string& sql)

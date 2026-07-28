@@ -202,4 +202,73 @@ recon rows --table public.orders --page 250
 expect_code 0 "after re-replication"
 expect_out "the two sides hold the same rows" "after re-replication"
 
+# --- 10. metrics --------------------------------------------------------------
+
+say "10. recon metrics agrees on a clean table"
+recon metrics --table public.orders
+expect_code 0 "metrics, clean"
+expect_out "count" "metrics lists the row count"
+expect_out "distinct(sku)" "metrics aggregates a compared column"
+expect_out "sum(amount)" "metrics aggregates a numeric column"
+expect_out "nulls(note)" "metrics counts NULLs on a nullable column"
+expect_not_out "DIFFERS" "metrics, clean"
+# sum(amount) must be rendered canonically, or 2211000.00 and 2211000 would read
+# as a difference on two engines that print the same number two ways.
+expect_out "0 differing" "metrics, clean"
+
+say "11. metrics notice damage that a row comparison would also see"
+dst_psql -c "UPDATE orders SET amount = amount + 5 WHERE id = 42" >/dev/null
+recon metrics --table public.orders
+expect_code 21 "metrics, damaged"
+expect_out "sum(amount)" "metrics, damaged"
+expect_out "DIFFERS" "metrics, damaged"
+# The row count is untouched, so it must still say ok — a metrics report where
+# everything turns red the moment anything does is not a diagnosis.
+printf '%s' "${OUT}" | grep -E "^  count .*ok" >/dev/null \
+  || { printf '%s\n' "${OUT}"; fail "an unaffected metric did not stay ok"; }
+
+say "12. a tolerance is honoured, and is not a licence to pass anything"
+cat > "${WORKDIR}/metrics.toml" <<TOML
+[recon.left]
+kind = "postgres"
+dsn = "postgresql://lb:lb@127.0.0.1:${SRC_PORT}/app"
+schema = "public"
+
+[recon.right]
+kind = "postgres"
+dsn = "postgresql://lb:lb@127.0.0.1:${DST_PORT}/target"
+schema = "public"
+
+[[recon.metric]]
+name    = "revenue_loose"
+left    = "SELECT sum(amount) FROM public.orders"
+right   = "SELECT sum(amount) FROM public.orders"
+compare = "tolerance:10"
+
+[[recon.metric]]
+name    = "revenue_tight"
+left    = "SELECT sum(amount) FROM public.orders"
+right   = "SELECT sum(amount) FROM public.orders"
+compare = "tolerance:0.001"
+
+[[recon.metric]]
+name    = "by_prefix"
+left    = "SELECT left(sku,1), count(*) FROM public.orders GROUP BY 1"
+right   = "SELECT left(sku,1), count(*) FROM public.orders GROUP BY 1"
+compare = "exact"
+TOML
+run "${LIGHTBYTES_BIN}" recon metrics --table public.orders --config "${WORKDIR}/metrics.toml"
+expect_code 21 "custom metrics"
+# The destination is 5 over. A tolerance of 10 absorbs it; one of 0.001 must not.
+printf '%s' "${OUT}" | grep -E "^  revenue_loose .*ok" >/dev/null \
+  || { printf '%s\n' "${OUT}"; fail "tolerance:10 did not absorb a difference of 5"; }
+printf '%s' "${OUT}" | grep -E "^  revenue_tight .*DIFFERS" >/dev/null \
+  || { printf '%s\n' "${OUT}"; fail "tolerance:0.001 absorbed a difference of 5"; }
+# A GROUP BY with no ORDER BY must still compare: recon sorts locally, because
+# two engines returning groups in different orders is not a difference.
+printf '%s' "${OUT}" | grep -E "^  by_prefix .*ok" >/dev/null \
+  || { printf '%s\n' "${OUT}"; fail "an unordered GROUP BY did not compare equal"; }
+
+dst_psql -c "UPDATE orders SET amount = amount - 5 WHERE id = 42" >/dev/null
+
 say "recon data rig passed (postgres:${PG_VERSION})"

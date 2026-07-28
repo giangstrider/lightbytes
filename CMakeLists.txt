@@ -105,6 +105,7 @@ add_library(lb_core
   src/lb/recon/endpoint_clickhouse.cpp
   src/lb/recon/endpoint_mysql.cpp
   src/lb/recon/endpoint_postgres.cpp
+  src/lb/recon/metrics.cpp
   src/lb/recon/native_types.cpp
   src/lb/recon/report.cpp
   src/lb/recon/run.cpp
@@ -203,6 +204,7 @@ if(LB_BUILD_TESTS)
     tests/test_iceberg_locate.cpp
     tests/test_recon_compat.cpp
     tests/test_recon_native_types.cpp
+    tests/test_recon_metrics.cpp
     tests/test_recon_scan.cpp
     tests/test_recon_schema.cpp
   )

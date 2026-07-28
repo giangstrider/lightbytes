@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "lb/recon/compare.hpp"
+#include "lb/recon/metrics.hpp"
 #include "lb/recon/endpoint.hpp"
 #include "lb/recon/scan.hpp"
 #include "lb/recon/report.hpp"
@@ -364,6 +365,86 @@ int run_data_compare(const Config& cfg, const Options& opts, Mode mode) {
     return exit_code(ErrorClass::recon_mismatch);
   }
   return 0;
+}
+
+int run_metrics(const Config& cfg, const Options& opts) {
+  // Metrics need the schemas only to know which columns to aggregate, so a
+  // blocked schema comparison is survivable here in a way it is not for a row
+  // comparison — there is no join to plan.
+  auto prepared = prepare(cfg, opts, Mode::rows);
+  if (!prepared) {
+    report_error(prepared.error());
+    return exit_code(prepared.error().cls);
+  }
+  auto& p = *prepared;
+
+  std::vector<MetricSpec> specs;
+  auto built = builtin_metrics(p.diff.left.engine, p.diff.left, p.diff.right.engine, p.diff.right,
+                               p.compared_columns, p.left_plan.canonical, p.left_plan.where);
+  if (!built) {
+    report_error(built.error());
+    return exit_code(built.error().cls);
+  }
+  specs = std::move(*built);
+
+  const bool custom_ok =
+      p.left->capabilities().arbitrary_sql && p.right->capabilities().arbitrary_sql;
+  for (const auto& m : cfg.recon.metrics) {
+    if (m.left.empty() || m.right.empty()) {
+      std::fprintf(stderr, "metric '%s': both `left` and `right` SQL are required\n",
+                   m.name.c_str());
+      return exit_code(ErrorClass::config);
+    }
+    auto tol = Tolerance::parse(m.compare);
+    if (!tol) {
+      report_error(tol.error());
+      return exit_code(tol.error().cls);
+    }
+    if (!custom_ok) {
+      // Reported rather than skipped: a metric that silently did not run is a
+      // check the operator believes they have and do not.
+      std::fprintf(stderr,
+                   "metric '%s': skipped — one endpoint has no SQL engine of its own\n",
+                   m.name.c_str());
+      continue;
+    }
+    MetricSpec s;
+    s.name = m.name.empty() ? "custom" : m.name;
+    s.left_sql = m.left;
+    s.right_sql = m.right;
+    s.tolerance = *tol;
+    s.custom = true;
+    specs.push_back(std::move(s));
+  }
+
+  std::vector<MetricResult> results;
+  for (const auto& s : specs) {
+    auto l = p.left->query_rows(s.left_sql);
+    auto r = p.right->query_rows(s.right_sql);
+    if (!l || !r) {
+      MetricResult failed;
+      failed.name = s.name;
+      failed.ran = false;
+      failed.detail = (!l ? l.error() : r.error()).message;
+      results.push_back(std::move(failed));
+      continue;
+    }
+    results.push_back(compare_metric(s, *l, *r, opts.max_diffs));
+  }
+
+  const std::string out =
+      opts.json ? render_metrics_json(results, p.diff, p.left->describe(), p.right->describe())
+                : render_metrics(results, p.diff, p.left->describe(), p.right->describe());
+  std::fputs(out.c_str(), stdout);
+
+  bool any_failed_to_run = false;
+  bool any_disagreed = false;
+  for (const auto& r : results) {
+    if (!r.ran) any_failed_to_run = true;
+    else if (!r.agreed) any_disagreed = true;
+  }
+  if (any_failed_to_run) return exit_code(ErrorClass::recon_incomparable);
+  return any_disagreed ? exit_code(ErrorClass::recon_mismatch) : 0;
 }
 
 int run_schema_diff(const Config& cfg, const Options& opts) {

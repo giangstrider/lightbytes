@@ -43,6 +43,7 @@ void print_usage() {
       "  recon schema  compare two schemas for interchange and comparability\n"
       "  recon keys    compare membership by key: in left not right, and back\n"
       "  recon rows    compare whole rows by digest (--explain names the columns)\n"
+      "  recon metrics count, distinct, nulls, sum/min/max, plus declared queries\n"
       "  recon all     schema, then rows\n"
       "  cutover       final consistency steps (sequence setval, checks)\n"
       "  version       print version\n"
@@ -448,8 +449,9 @@ int cmd_recon(const Args& args) {
     return rows_code != 0 ? rows_code : schema_code;
   }
   if (args.subcommand == "metrics") {
-    std::fprintf(stderr, "recon metrics: not implemented yet — phase R3 (DESIGN §14).\n");
-    return lb::exit_code(lb::ErrorClass::config);
+    auto cfg = load_config_for_recon(args, !args.left_uri.empty() && !args.right_uri.empty());
+    if (!cfg) return cfg.error();
+    return lb::recon::run_metrics(*cfg, recon_options(args));
   }
   std::fprintf(stderr, "unknown recon mode '%s' (schema, keys, rows, metrics, all)\n",
                args.subcommand.c_str());

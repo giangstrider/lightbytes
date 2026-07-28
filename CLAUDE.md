@@ -53,6 +53,7 @@ lightbytes inspect       one relation's schema (--side, --list, --json)
 lightbytes recon schema  compare two schemas; exit 21 differ, 22 incomparable
 lightbytes recon keys    membership by key, merge-joined in constant memory
 lightbytes recon rows    whole rows by digest (--explain names the columns)
+lightbytes recon metrics count/distinct/nulls/sum/min/max, plus declared queries
 ```
 
 `inspect` and `recon schema` take `--left`/`--right` URIs and need no config file
@@ -98,7 +99,7 @@ regressed rather than that the check is optional.
 
 Two tiers, and both matter:
 
-- **Unit** (`tests/`, ~334 cases) — a dependency-free harness in `lb_test.hpp`.
+- **Unit** (`tests/`, ~344 cases) — a dependency-free harness in `lb_test.hpp`.
   `LB_TEST(name)` registers, `LB_CHECK(expr)` asserts.
 - **Integration rigs** (`tests/integration/*.sh`) — real Postgres in Docker.
   These are where the real bugs have been found; every bug fixed so far came

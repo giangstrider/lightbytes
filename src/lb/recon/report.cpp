@@ -386,3 +386,71 @@ std::string render_compare_json(const CompareStats& stats, const SchemaDiff& dif
 }
 
 }  // namespace lb::recon
+
+// --- metrics -----------------------------------------------------------------
+
+namespace lb::recon {
+
+std::string render_metrics(const std::vector<MetricResult>& results, const SchemaDiff& diff,
+                           const std::string& left_label, const std::string& right_label) {
+  std::vector<std::string> names;
+  for (const auto& r : results) names.push_back(r.name);
+  const std::size_t nw = widest(names, 8);
+
+  std::string out;
+  out += "left   " + diff.left.name.to_string() + "  —  " + left_label + "\n";
+  out += "right  " + diff.right.name.to_string() + "  —  " + right_label + "\n\n";
+  out += "  " + pad("metric", nw) + "  " + pad("left", 22) + "  " + pad("right", 22) + "  result\n";
+  out += "  " + std::string(nw, '-') + "  " + std::string(22, '-') + "  " + std::string(22, '-') +
+         "  ------\n";
+
+  std::size_t disagreed = 0, failed = 0;
+  for (const auto& r : results) {
+    const std::string l = r.left.has_value() ? *r.left : (r.ran ? "NULL" : "—");
+    const std::string rv = r.right.has_value() ? *r.right : (r.ran ? "NULL" : "—");
+    const char* verdict = !r.ran ? "ERROR" : (r.agreed ? "ok" : "DIFFERS");
+    out += "  " + pad(r.name, nw) + "  " + pad(l, 22) + "  " + pad(rv, 22) + "  " + verdict + "\n";
+    if (!r.ran) {
+      ++failed;
+      out += "  " + std::string(nw, ' ') + "  " + r.detail + "\n";
+    } else if (!r.agreed) {
+      ++disagreed;
+      if (!r.detail.empty() && r.left_rows + r.right_rows > 2) {
+        out += "  " + std::string(nw, ' ') + "  " + r.detail + "\n";
+      }
+      for (const auto& [lrow, rrow] : r.differing_rows) {
+        out += "  " + std::string(nw, ' ') + "    " +
+               (lrow.empty() ? "right only: " + rrow : "left only:  " + lrow) + "\n";
+      }
+    }
+  }
+
+  out += "\n" + std::to_string(results.size()) + " metric(s), " + std::to_string(disagreed) +
+         " differing";
+  if (failed > 0) out += ", " + std::to_string(failed) + " could not run";
+  out += "\n";
+  return out;
+}
+
+std::string render_metrics_json(const std::vector<MetricResult>& results, const SchemaDiff& diff,
+                                const std::string& left_label, const std::string& right_label) {
+  std::string out = "{\n";
+  out += "  \"left\": {\"endpoint\": " + q(left_label) + ", \"relation\": " +
+         q(diff.left.name.to_string()) + "},\n";
+  out += "  \"right\": {\"endpoint\": " + q(right_label) + ", \"relation\": " +
+         q(diff.right.name.to_string()) + "},\n";
+  out += "  \"metrics\": [\n";
+  for (std::size_t i = 0; i < results.size(); ++i) {
+    const auto& r = results[i];
+    out += "    {\"name\": " + q(r.name) + ", \"ran\": " + (r.ran ? "true" : "false") +
+           ", \"agreed\": " + (r.agreed ? "true" : "false") +
+           ", \"left\": " + (r.left ? q(*r.left) : "null") +
+           ", \"right\": " + (r.right ? q(*r.right) : "null") + ", \"detail\": " + q(r.detail) +
+           "}";
+    out += (i + 1 < results.size() ? ",\n" : "\n");
+  }
+  out += "  ]\n}\n";
+  return out;
+}
+
+}  // namespace lb::recon

@@ -41,6 +41,9 @@ void print_usage() {
       "  doctor        explain current alerts with remediation\n"
       "  inspect       show one relation's schema (--table, --side left|right)\n"
       "  recon schema  compare two schemas for interchange and comparability\n"
+      "  recon keys    compare membership by key: in left not right, and back\n"
+      "  recon rows    compare whole rows by digest (--explain names the columns)\n"
+      "  recon all     schema, then rows\n"
       "  cutover       final consistency steps (sequence setval, checks)\n"
       "  version       print version\n"
       "\n"
@@ -74,6 +77,12 @@ struct Args {
   bool json = false;
   bool list = false;
   bool force = false;
+  bool explain = false;
+  bool print_sql = false;
+  std::size_t max_diffs = 20;
+  std::size_t page = 10000;
+  std::string where;
+  int recheck_after = -1;
 };
 
 Args parse_args(int argc, char** argv) {
@@ -119,6 +128,19 @@ Args parse_args(int argc, char** argv) {
     if (std::strcmp(argv[i], "--json") == 0) args.json = true;
     if (std::strcmp(argv[i], "--list") == 0) args.list = true;
     if (std::strcmp(argv[i], "--force") == 0) args.force = true;
+    if (std::strcmp(argv[i], "--explain") == 0) args.explain = true;
+    if (std::strcmp(argv[i], "--print-sql") == 0) args.print_sql = true;
+    if (std::strcmp(argv[i], "--max-diffs") == 0 && i + 1 < argc) {
+      args.max_diffs = std::strtoull(argv[i + 1], nullptr, 10);
+    }
+    if (std::strcmp(argv[i], "--page") == 0 && i + 1 < argc) {
+      args.page = std::strtoull(argv[i + 1], nullptr, 10);
+    }
+    if (std::strcmp(argv[i], "--where") == 0 && i + 1 < argc) args.where = argv[i + 1];
+    if (std::strcmp(argv[i], "--recheck") == 0) args.recheck_after = 0;
+    if (std::strcmp(argv[i], "--recheck-after") == 0 && i + 1 < argc) {
+      args.recheck_after = static_cast<int>(std::strtol(argv[i + 1], nullptr, 10));
+    }
   }
   return args;
 }
@@ -133,6 +155,12 @@ lb::recon::Options recon_options(const Args& args) {
   o.json = args.json;
   o.list = args.list;
   o.force = args.force;
+  o.explain = args.explain;
+  o.print_sql = args.print_sql;
+  o.max_diffs = args.max_diffs;
+  o.page = args.page > 0 ? args.page : 10000;
+  o.where = args.where;
+  o.recheck_after = args.recheck_after;
   return o;
 }
 
@@ -397,13 +425,30 @@ int cmd_recon(const Args& args) {
     if (!cfg) return cfg.error();
     return lb::recon::run_schema_diff(*cfg, recon_options(args));
   }
-  if (args.subcommand == "keys" || args.subcommand == "rows" || args.subcommand == "metrics" ||
-      args.subcommand == "all") {
-    std::fprintf(stderr,
-                 "recon %s: not implemented yet — phase %s (DESIGN §14).\n"
-                 "`recon schema` is available and is the prerequisite: it decides which\n"
-                 "columns a data comparison may use.\n",
-                 args.subcommand.c_str(), args.subcommand == "metrics" ? "R3" : "R2");
+  if (args.subcommand == "keys" || args.subcommand == "rows") {
+    auto cfg = load_config_for_recon(args, !args.left_uri.empty() && !args.right_uri.empty());
+    if (!cfg) return cfg.error();
+    return lb::recon::run_data_compare(
+        *cfg, recon_options(args),
+        args.subcommand == "rows" ? lb::recon::Mode::rows : lb::recon::Mode::keys);
+  }
+  if (args.subcommand == "all") {
+    // Stops at the first stage that makes the next one meaningless: a blocked
+    // schema means the key columns are not agreed, and a key comparison that
+    // finds nothing in common makes a row comparison pure noise.
+    auto cfg = load_config_for_recon(args, !args.left_uri.empty() && !args.right_uri.empty());
+    if (!cfg) return cfg.error();
+    const int schema_code = lb::recon::run_schema_diff(*cfg, recon_options(args));
+    if (schema_code == lb::exit_code(lb::ErrorClass::recon_incomparable) && !args.force) {
+      return schema_code;
+    }
+    std::printf("\n");
+    const int rows_code =
+        lb::recon::run_data_compare(*cfg, recon_options(args), lb::recon::Mode::rows);
+    return rows_code != 0 ? rows_code : schema_code;
+  }
+  if (args.subcommand == "metrics") {
+    std::fprintf(stderr, "recon metrics: not implemented yet — phase R3 (DESIGN §14).\n");
     return lb::exit_code(lb::ErrorClass::config);
   }
   std::fprintf(stderr, "unknown recon mode '%s' (schema, keys, rows, metrics, all)\n",

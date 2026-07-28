@@ -1,6 +1,7 @@
 #include "lb/recon/report.hpp"
 
 #include <algorithm>
+#include <map>
 
 #include "lb/format/json.hpp"
 
@@ -173,6 +174,212 @@ std::string render_diff_json(const SchemaDiff& diff, const std::string& left_lab
     out += "    {\"severity\": " + q(to_string(f.severity)) + ", \"title\": " + q(f.title) +
            ", \"detail\": " + q(f.detail) + ", \"remediation\": " + q(f.remediation) + "}";
     out += (i + 1 < diff.findings.size() ? ",\n" : "\n");
+  }
+  out += "  ]\n}\n";
+  return out;
+}
+
+}  // namespace lb::recon
+
+// --- data comparison ---------------------------------------------------------
+
+namespace lb::recon {
+namespace {
+
+std::string key_text(const std::vector<std::string>& key) {
+  std::string s;
+  for (const auto& v : key) s += (s.empty() ? "" : " | ") + v;
+  return s;
+}
+
+std::string cell_text(const std::optional<std::string>& v) {
+  // NULL and the empty string are different values and the report must not blur
+  // them — that distinction is the whole reason the canonical form
+  // length-prefixes rather than delimits.
+  return v.has_value() ? ("'" + *v + "'") : "NULL";
+}
+
+}  // namespace
+
+std::vector<ExplainedRow> explain_rows(
+    const ScanPlan& plan, const std::vector<std::string>& column_names,
+    const std::vector<std::vector<std::string>>& keys,
+    const std::vector<std::vector<std::optional<std::string>>>& left,
+    const std::vector<std::vector<std::optional<std::string>>>& right) {
+  const std::size_t nk = plan.key_columns.size();
+  const auto index = [nk](const std::vector<std::vector<std::optional<std::string>>>& rows) {
+    std::map<std::string, std::vector<std::optional<std::string>>> by_key;
+    for (const auto& r : rows) {
+      std::string k;
+      for (std::size_t i = 0; i < nk && i < r.size(); ++i) k += r[i].value_or("\x01") + "\x02";
+      by_key[k] = r;
+    }
+    return by_key;
+  };
+  const auto li = index(left);
+  const auto ri = index(right);
+
+  std::vector<ExplainedRow> out;
+  for (const auto& key : keys) {
+    std::string k;
+    for (const auto& v : key) k += v + "\x02";
+    const auto l = li.find(k);
+    const auto r = ri.find(k);
+    if (l == li.end() || r == ri.end()) continue;
+    ExplainedRow row;
+    row.key = key;
+    for (std::size_t c = 0; c < column_names.size(); ++c) {
+      const std::size_t at = nk + c;
+      const auto lv = at < l->second.size() ? l->second[at] : std::optional<std::string>{};
+      const auto rv = at < r->second.size() ? r->second[at] : std::optional<std::string>{};
+      if (lv != rv) row.cells.push_back({column_names[c], lv, rv});
+    }
+    if (!row.cells.empty()) out.push_back(std::move(row));
+  }
+  return out;
+}
+
+std::string render_compare(const CompareStats& stats, const SchemaDiff& diff,
+                           const std::string& left_label, const std::string& right_label,
+                           bool rows_mode, const std::vector<std::string>& compared_columns,
+                           const std::vector<ExplainedRow>& explained, RecheckResult recheck) {
+  std::string out;
+  out += "left   " + diff.left.name.to_string() + "  —  " + left_label + "\n";
+  out += "right  " + diff.right.name.to_string() + "  —  " + right_label + "\n";
+  out += "key    " + key_list(diff.key_columns) + "\n";
+  if (rows_mode) {
+    std::string cols;
+    for (const auto& c : compared_columns) cols += (cols.empty() ? "" : ", ") + c;
+    out += "cols   " + (cols.empty() ? std::string("(none)") : cols) + "\n";
+    // Silence about what was left out reads as "everything was checked".
+    std::string skipped;
+    for (const auto& c : diff.columns) {
+      if (c.compared || c.is_key) continue;
+      skipped += (skipped.empty() ? "" : ", ") + c.name +
+                 (c.excluded ? " (excluded)" : " (" + std::string(to_string(c.comparability)) + ")");
+    }
+    if (!skipped.empty()) out += "skipped " + skipped + "\n";
+  }
+  out += "\n";
+
+  const auto line = [&](const char* label, std::uint64_t n) {
+    out += "  " + pad(label, 22) + std::to_string(n) + "\n";
+  };
+  line("rows left", stats.left_rows);
+  line("rows right", stats.right_rows);
+  line("only in left", stats.only_left);
+  line("only in right", stats.only_right);
+  if (rows_mode) {
+    line("matched, identical", stats.matched_identical);
+    line("matched, differing", stats.matched_differing);
+  } else {
+    line("keys in both", stats.matched_identical);
+  }
+  if (stats.duplicate_left > 0) line("duplicate keys left", stats.duplicate_left);
+  if (stats.duplicate_right > 0) line("duplicate keys right", stats.duplicate_right);
+
+  const auto sample_block = [&](const char* title, const std::vector<KeyTuple>& keys,
+                                std::uint64_t total) {
+    if (keys.empty()) return;
+    out += "\n" + std::string(title) + " (" + std::to_string(keys.size()) + " of " +
+           std::to_string(total) + " shown):\n";
+    for (const auto& k : keys) out += "  " + key_text(k) + "\n";
+  };
+  sample_block("keys only in left", stats.sample_only_left, stats.only_left);
+  sample_block("keys only in right", stats.sample_only_right, stats.only_right);
+  if (rows_mode) {
+    sample_block("keys whose rows differ", stats.sample_differing, stats.matched_differing);
+  }
+
+  if (!explained.empty()) {
+    out += "\ndiffering values:\n";
+    for (const auto& row : explained) {
+      out += "  key " + key_text(row.key) + "\n";
+      for (const auto& c : row.cells) {
+        out += "    " + pad(c.column, 20) + "left " + cell_text(c.left) + "  right " +
+               cell_text(c.right) + "\n";
+      }
+    }
+  }
+
+  if (recheck.has_value()) {
+    const auto [n, still] = *recheck;
+    out += "\nsecond look: " + std::to_string(n) + " key(s) re-read, " + std::to_string(still) +
+           " still differing";
+    if (still < n) {
+      out += " — " + std::to_string(n - still) +
+             " resolved, which is replication lag rather than drift";
+    }
+    out += "\n";
+  }
+
+  out += "\n";
+  if (stats.identical()) {
+    out += rows_mode ? "the two sides hold the same rows\n" : "the two sides hold the same keys\n";
+  } else {
+    out += std::to_string(stats.differences()) + " difference(s)\n";
+  }
+  return out;
+}
+
+std::string render_compare_json(const CompareStats& stats, const SchemaDiff& diff,
+                                const std::string& left_label, const std::string& right_label,
+                                bool rows_mode,
+                                const std::vector<std::string>& compared_columns,
+                                const std::vector<ExplainedRow>& explained,
+                                RecheckResult recheck) {
+  const auto keys_json = [](const std::vector<KeyTuple>& keys) {
+    std::string s = "[";
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+      s += (i ? ", " : "") + std::string("[");
+      for (std::size_t j = 0; j < keys[i].size(); ++j) s += (j ? ", " : "") + q(keys[i][j]);
+      s += "]";
+    }
+    return s + "]";
+  };
+
+  std::string out = "{\n";
+  out += "  \"mode\": " + q(rows_mode ? "rows" : "keys") + ",\n";
+  out += "  \"left\": {\"endpoint\": " + q(left_label) + ", \"relation\": " +
+         q(diff.left.name.to_string()) + "},\n";
+  out += "  \"right\": {\"endpoint\": " + q(right_label) + ", \"relation\": " +
+         q(diff.right.name.to_string()) + "},\n";
+  out += "  \"compared_columns\": [";
+  for (std::size_t i = 0; i < compared_columns.size(); ++i) {
+    out += (i ? ", " : "") + q(compared_columns[i]);
+  }
+  out += "],\n";
+  out += "  \"rows_left\": " + std::to_string(stats.left_rows) + ",\n";
+  out += "  \"rows_right\": " + std::to_string(stats.right_rows) + ",\n";
+  out += "  \"only_left\": " + std::to_string(stats.only_left) + ",\n";
+  out += "  \"only_right\": " + std::to_string(stats.only_right) + ",\n";
+  out += "  \"matched_identical\": " + std::to_string(stats.matched_identical) + ",\n";
+  out += "  \"matched_differing\": " + std::to_string(stats.matched_differing) + ",\n";
+  out += "  \"duplicate_left\": " + std::to_string(stats.duplicate_left) + ",\n";
+  out += "  \"duplicate_right\": " + std::to_string(stats.duplicate_right) + ",\n";
+  out += "  \"identical\": " + std::string(stats.identical() ? "true" : "false") + ",\n";
+  out += "  \"sample_only_left\": " + keys_json(stats.sample_only_left) + ",\n";
+  out += "  \"sample_only_right\": " + keys_json(stats.sample_only_right) + ",\n";
+  out += "  \"sample_differing\": " + keys_json(stats.sample_differing) + ",\n";
+  if (recheck.has_value()) {
+    out += "  \"recheck\": {\"rechecked\": " + std::to_string(recheck->first) +
+           ", \"still_differing\": " + std::to_string(recheck->second) + "},\n";
+  }
+  out += "  \"explained\": [\n";
+  for (std::size_t i = 0; i < explained.size(); ++i) {
+    out += "    {\"key\": [";
+    for (std::size_t j = 0; j < explained[i].key.size(); ++j) {
+      out += (j ? ", " : "") + q(explained[i].key[j]);
+    }
+    out += "], \"cells\": [";
+    for (std::size_t j = 0; j < explained[i].cells.size(); ++j) {
+      const auto& c = explained[i].cells[j];
+      out += (j ? ", " : "") + std::string("{\"column\": ") + q(c.column) + ", \"left\": " +
+             (c.left ? q(*c.left) : "null") + ", \"right\": " + (c.right ? q(*c.right) : "null") +
+             "}";
+    }
+    out += "]}";
+    out += (i + 1 < explained.size() ? ",\n" : "\n");
   }
   out += "  ]\n}\n";
   return out;

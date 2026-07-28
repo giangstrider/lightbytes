@@ -18,11 +18,27 @@ struct Options {
   bool json = false;
   bool list = false;   // inspect with no --table: enumerate relations
   bool force = false;  // proceed past a blocker
+
+  // Data comparison.
+  bool explain = false;        // second pass: name the columns that differ
+  std::size_t max_diffs = 20;  // bound on keys sampled, explained and rechecked
+  std::size_t page = 10000;    // rows per round trip; memory is O(this)
+  std::string where;           // shared predicate, applied verbatim to both sides
+  int recheck_after = -1;      // seconds; <0 disables the second look
+  // Print the scan SQL for both sides and stop. The differential rig runs that
+  // exact text against each engine and against Python, which is the only way to
+  // check the canonical rendering against something that is not us.
+  bool print_sql = false;
 };
+
+// `recon keys` compares membership only; `recon rows` also hashes the payload.
+// One engine, two projections.
+enum class Mode { keys, rows };
 
 // Both return the process exit code, having already written to stdout/stderr:
 // 0 clean, 21 differences, 22 blocked, or an ErrorClass code for a failure to run.
 int run_inspect(const Config& cfg, const Options& opts);
 int run_schema_diff(const Config& cfg, const Options& opts);
+int run_data_compare(const Config& cfg, const Options& opts, Mode mode);
 
 }  // namespace lb::recon

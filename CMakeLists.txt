@@ -97,6 +97,8 @@ add_library(lb_core
   src/lb/pivot.cpp
   src/lb/position.cpp
   src/lb/recovery.cpp
+  src/lb/recon/canonical.cpp
+  src/lb/recon/compare.cpp
   src/lb/recon/compat.cpp
   src/lb/recon/endpoint.cpp
   src/lb/recon/endpoint_clickhouse.cpp
@@ -105,6 +107,7 @@ add_library(lb_core
   src/lb/recon/native_types.cpp
   src/lb/recon/report.cpp
   src/lb/recon/run.cpp
+  src/lb/recon/scan.cpp
   src/lb/recon/schema_diff.cpp
   src/lb/relation.cpp
   src/lb/source/pg_types.cpp
@@ -196,6 +199,7 @@ if(LB_BUILD_TESTS)
     tests/test_snowflake_auth.cpp
     tests/test_recon_compat.cpp
     tests/test_recon_native_types.cpp
+    tests/test_recon_scan.cpp
     tests/test_recon_schema.cpp
   )
   target_link_libraries(lightbytes_tests PRIVATE lb_core)

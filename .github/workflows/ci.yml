@@ -81,6 +81,13 @@ jobs:
       # versions before, which is how `status` came to be broken on PG16 alone.
       - name: Recon schema rig — inspect and compare schemas (postgres:${{ matrix.pg }})
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_recon_schema_rig.sh ./build/lightbytes
+      - name: Recon data rig — compare a replicated table, then damage it (postgres:${{ matrix.pg }})
+        run: PG_VERSION=${{ matrix.pg }} tests/integration/run_recon_data_rig.sh ./build/lightbytes
+      # The canonical rendering does not vary with the Postgres version, and this
+      # one costs three containers plus a Python cross-check, so once is enough.
+      - name: Recon canonical rig — three engines and Python must agree (postgres:17 only)
+        if: matrix.pg == 17
+        run: tests/integration/run_recon_canonical_rig.sh ./build/lightbytes
       # Needs real history to check out the previous revision from, so it cannot
       # run on the default shallow clone.
       - name: Fetch history for the upgrade rig

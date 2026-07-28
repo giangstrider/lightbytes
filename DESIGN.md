@@ -376,6 +376,27 @@ reasoned about.
 
 Deliberately deferred past v1: hand-rolled wire protocol (one memcpy vs the walsender ceiling — confirmed correct by the audit), steady-state PK-hash parallel apply (the drain-mode variant ships in v0.5), bounded last-image TOAST cache, two-phase decoding, per-sink independent slots, dictionary vectors in ColumnBatch, Dynamic-Tables normalize executor, and **row-native sealed batches with lazy per-column pivot** for the Pg→Pg passthrough path — every v1 sink format is row-major (COPY tuples, CSV lines, NDJSON), so the eager pivot round-trips two full memory passes; columnar still earns bitmaps/dedup/SIMD-escaping/Parquet, but revisit when profiling shows the passes matter.
 
+### Reconciliation (decided 2026-07-28)
+
+A second product axis, not a feature of the pipeline: **two peers compared**,
+where either peer may be a database, a file, or an object store. Design in §17.
+Sequenced schema-first, because the type-canonicalisation rules the data
+comparison depends on are unit-testable as schema verdicts before they are
+load-bearing over a network — and because a wrong canonicalisation reports drift
+on a healthy pipeline, which is the failure mode that gets a tool muted.
+
+| Phase | Status | Content |
+|---|---|---|
+| **R1** | ✅ shipped | The endpoint seam (`recon/endpoint.hpp`), `describe_relation` for Postgres, MySQL and ClickHouse, `inspect` (`--list`, `--json`), and `recon schema` with the dual interchange/comparability verdicts of §17.3, name mapping, key override, column exclusion and the 0/21/22 exit codes. No data is read. 57 unit tests plus `run_recon_schema_rig.sh` on PG13 and PG17 against live Postgres, MySQL 8.0 **and** ClickHouse 24.3 — every endpoint executed, none merely reasoned about — which is what found the two bugs below. Endpoints are reachable as `--left`/`--right` URIs with no config file at all, and default to the configured pipeline's source and sink when a config exists |
+| **R2** | ⬜ not started | Canonical rendering (§17.4) and the merge-join engine (§17.5): `recon keys` and `recon rows`, `--explain`, kind-aware key ordering with the collation refusal, and lag-versus-drift classification (§17.7) — which lands here rather than later because the first real comparison is against a live pipeline. Gated on the differential canonicalisation fixture, the data rig and the collation phase |
+| **R3** | ⬜ not started | `recon metrics`: built-in aggregates and declared custom query pairs, compared as result sets under the same canonical rendering |
+| **R4** | ⬜ not started | File endpoints in core: CSV/TSV with an external merge sort, Parquet read (flat, `PLAIN`/`RLE_DICTIONARY`, snappy/zstd) reusing the writer's thrift codec, schema adoption, and `--keyless`. Self-check rig: source versus the S3 sink's own Parquet |
+| **R5** | ⬜ not started | DuckDB `dlopen`'d through its C API for xlsx, ndjson, Iceberg, Delta and SQL over files. **Gated on a spike**, not an assumption: static-musl linkage and offline extension bundling are both unverified (§17.8). `--emit-repair-sql` |
+
+Warehouse endpoints (Snowflake, BigQuery, Databricks) inherit the EXPERIMENTAL
+banner their sinks carry — a recon endpoint against an account nobody has is no
+more verified than a sink against it.
+
 ## 15. Top risks (owned, not resolved)
 
 1. **Zero-copy use-after-free** — C++ has no borrow checker. Mitigation: pin protocol, const-after-seal, sanitizers + fuzzing in CI as first-class budget.
@@ -384,7 +405,7 @@ Deliberately deferred past v1: hand-rolled wire protocol (one memcpy vs the wals
 4. **Snowpipe Streaming high-performance API youth** (GA Sep 2025) — file mode is the default precisely so streaming can mature as opt-in.
 5. **Scope vs small team** — mitigated by Postgres-sink-first sequencing; Snowflake ships one milestone later on the same batch/watermark machinery.
 6. **The drain controller is new complexity** — adaptive feedback loops can oscillate or mask sizing bugs. Mitigations: few inputs (slot lag, ring occupancy, commit latency), monotonic knob maps with hysteresis, every active knob value exported as a metric, and a `--static-sizing` escape hatch that pins tail values.
- (§17.4). Pushdown digests make correctness depend on five engines rendering a value to identical text; one wrong rule reports drift on a healthy pipeline, and an alert that cries wolf gets muted, after which the tool is worse than absent. Mitigations: the canonicalisation is verified differentially against Python rather than against itself, `not_comparable` is a first-class verdict rather than a best effort, floats are excluded unless a tolerance is set, and lag is classified apart from drift by construction.
+7. **Recon's false-positive risk is worse than its false-negative risk** (§17.4). Pushdown digests make correctness depend on five engines rendering a value to identical text; one wrong rule reports drift on a healthy pipeline, and an alert that cries wolf gets muted, after which the tool is worse than absent. Mitigations: the canonicalisation is verified differentially against Python rather than against itself, `not_comparable` is a first-class verdict rather than a best effort, floats are excluded unless a tolerance is set, and lag is classified apart from drift by construction.
 
 ## 16. Key references
 
@@ -396,4 +417,439 @@ Deliberately deferred past v1: hand-rolled wire protocol (one memcpy vs the wals
 - Supermetal CDC benchmark: https://www.supermetal.io/blog/cdc-benchmark-supermetal-debezium-flink
 - Snowflake: snowpipe-streaming-high-performance REST docs · data-load-snowpipe-billing (0.0037 credits/GB model, Dec 2025)
 - Postgres bulk ingest: https://www.tigerdata.com/blog/benchmarking-postgresql-batch-ingest
- `pt-table-checksum` / `pt-table-sync` (chunked checksums, replica-side verification) · `data-diff` (Datafold; bisection over key ranges) · Cassandra Merkle-tree repair · Great Expectations (assertion framing, not diffing)
+- Reconciliation prior art: Percona `pt-table-checksum` / `pt-table-sync` (chunked checksums, replica-side verification) · `data-diff` (Datafold; bisection over key ranges) · Cassandra Merkle-tree repair · Great Expectations (assertion framing, not diffing)
+
+## 17. Reconciliation
+
+> **Status: R1 shipped and rig-verified; R2–R5 designed, nothing built.**
+> `inspect` and `recon schema` work against Postgres, MySQL and ClickHouse, with
+> the dual verdicts of §17.3 — see the roadmap in §14 for exactly what that
+> covers. Everything about *data* comparison below is still a proposal: §17.4 in
+> particular is a set of claims about how five engines render values, no line of
+> it has been executed, and claims of that shape have been wrong here before —
+> see the `DATETIME_PRECISION` and `unchanged-toast-datum` entries in
+> `CLAUDE.md`. Read the verification plan in §17.11 as part of the design, not
+> as an afterthought to it.
+
+### 17.1 Why this belongs in this binary
+
+Replication answers "is the destination receiving changes?". It never answers
+"does the destination hold the same data?" — and those come apart quietly: a
+snapshot that raced a DDL, a `MINIMAL` row image that dropped a column, an ETL
+job someone else runs into the same table, a sink whose type mapping rounded.
+Every CDC deployment eventually grows a reconciliation script, and it is always
+worse than the one the replication tool could have shipped, because the tool
+already knows both endpoints, both schemas, and where the watermark is.
+
+The second reason is that reconciliation is not only a *CDC* problem. Comparing
+an export against a table, last night's CSV against this morning's, a Parquet
+dataset against the database it came from — those are the same operation with
+different endpoints. So the model here is **two peers, not a source and a sink**,
+and the comparison engine is written once against an endpoint interface that a
+file satisfies as easily as a database.
+
+This shares the north star rather than diverging from it: one process, one
+machine, larger-than-memory by design. A comparison that needs a cluster is out
+of scope for the same reason a replication topology that needs one is.
+
+### 17.2 The endpoint model
+
+`ISource` streams a change log; `ISink` writes. Reconciliation does neither — it
+reads, symmetrically, from both sides, and half the endpoints it must support
+are neither a source nor a sink (a CSV file is not a CDC source; the S3 sink is
+something recon has to *read back*). So it gets its own seam, in
+`src/lb/recon/endpoint.hpp`:
+
+```cpp
+namespace lb::recon {
+
+// Endpoints answer capability questions rather than being switched on by type,
+// for the same reason ISink::set_redirect returns bool: a capability answer is
+// testable and an RTTI check is not.
+struct Capabilities {
+  bool digest_pushdown = false;  // can compute md5() over canonical text in-engine
+  bool ordered_scan = false;     // can ORDER BY key columns; otherwise we spill-sort
+  bool arbitrary_sql = false;    // custom-query metrics are available
+  bool describes_types = false;  // has real column types (a CSV does not)
+};
+
+class IEndpoint {
+ public:
+  virtual std::string describe() const = 0;
+  virtual Capabilities capabilities() const = 0;
+
+  virtual std::expected<std::vector<QualifiedName>, Error> list_relations() = 0;
+  virtual std::expected<RelationDescriptor, Error> describe_relation(const QualifiedName&) = 0;
+
+  // The ordered (key, digest) stream the comparison consumes. One row at a time,
+  // never materialised: this is what keeps a billion-row comparison O(1) in memory.
+  virtual std::expected<std::unique_ptr<IDigestCursor>, Error> scan(const ScanPlan&) = 0;
+
+  // Second pass: full canonical values for a bounded key set. Turns "row differs"
+  // into "amount: left=10.50 right=10.5".
+  virtual std::expected<std::vector<RowValues>, Error> fetch(const ScanPlan&,
+                                                             std::span<const KeyTuple>) = 0;
+
+  virtual std::expected<MetricValue, Error> metric(const MetricSpec&) = 0;
+};
+
+}  // namespace lb::recon
+```
+
+`RelationDescriptor` is the one from `schema.hpp` — the same type the relation
+cache and every sink already speak. That is the whole reason the Phase 0b seam
+was worth building: the logical-type layer that let a sink emit DDL for a source
+it knows nothing about is exactly what lets a comparison relate two schemas from
+different families.
+
+### 17.3 Schema comparison: two verdicts, not one
+
+Each column pair gets **two independent verdicts**, and collapsing them would be
+invariant 3's mistake one level up — they are genuinely orthogonal, and the pair
+that proves it is `float64 → float64`, which is perfectly interchangeable and
+not reliably comparable.
+
+**Interchange** — can the right-hand type hold every value the left can? Computed
+left→right, because that is the replication direction.
+
+| Verdict | Meaning | Example |
+|---|---|---|
+| `identical` | same kind, same precision and scale | `int64` → `int64` |
+| `widening` | right holds everything left can, and more | `int32` → `int64`, `varchar(20)` → `varchar(50)` |
+| `representational` | values survive; semantics, sortability or indexability change | `uuid` → `string(36)`, `decimal` → `string` |
+| `approximating` | values survive *approximately*; rounds silently rather than erroring | `decimal(18,4)` → `float64` |
+| `narrowing` | right cannot hold every left value | `int64` → `int32`, `timestamptz` → `timestamp` |
+| `incompatible` | no meaningful mapping | `boolean` → `date` |
+| `missing_right` / `missing_left` | column absent on one side | |
+
+`approximating` is separated from `narrowing` deliberately. A narrowing
+conversion fails loudly at some value; an approximating one succeeds on every
+value and is wrong on most of them, which is far more dangerous and is exactly
+the class of defect reconciliation exists to find.
+
+**Comparability** — can these two columns be compared at all, by the mechanism in
+§17.4?
+
+| Verdict | Meaning |
+|---|---|
+| `exact` | canonical text agrees byte-for-byte on both engines |
+| `normalized` | agrees after a stated normalisation, e.g. decimal trailing-zero trim |
+| `approximate` | only within a tolerance — every float pair |
+| `not_comparable` | JSON object key order, arrays, cross-family `interval` |
+
+Beyond column pairs, the schema pass reports three findings that are not about
+types at all, and each of them blocks a data comparison rather than merely
+annotating it:
+
+- **Key disagreement.** Different key columns on the two sides means there is
+  nothing to join on. `[[recon.table]] key = [...]` overrides, because a
+  warehouse table frequently has no declared primary key at all.
+- **Nullability tightening.** Right is `NOT NULL` where left is nullable: not a
+  comparison problem, but a replication failure waiting for its first NULL.
+- **Key collation.** See §17.5 — a text key column whose engine-side ordering is
+  not byte ordering breaks the merge join *silently*, which is the worst
+  available failure mode, so it is refused rather than warned about.
+
+### 17.4 Canonical rendering — the crux, and the risk
+
+Two rows are equal when their columns render to identical text under one shared
+canonical form. Every engine must be told, in its own SQL, how to produce that
+form. This is the entire correctness surface of the feature: get one rule wrong
+and recon reports drift on a healthy pipeline, which is worse than useless
+because it trains the operator to ignore it.
+
+**Row assembly is length-prefixed**, not delimited:
+
+```
+row_canon  =  ⨁ over compared columns of  ( octet_length(v) || ':' || v )
+NULL       →  "-1:"          empty string → "0:"
+```
+
+Length prefixing removes the delimiter-escaping problem completely — `('ab','c')`
+and `('a','bc')` cannot collide — and gives NULL a representation that no value
+can forge, which is the three-state-cell discipline (invariant 3) applied to
+comparison. `octet_length` and not character length: byte counts are the only
+measure five engines agree on for multibyte text.
+
+Per-kind canonical forms:
+
+| Kind | Canonical form |
+|---|---|
+| `boolean` | `0` / `1` |
+| `int16/32/64` | decimal, no leading zeros, `-` for negative, `0` never `-0` |
+| `decimal` | trailing zeros after the point trimmed, then a trailing `.` trimmed; `-0` → `0` |
+| `float32/64` | **not exact.** Rendered at `--float-digits` (default 15) and compared with `--float-tolerance`; a column with neither set is reported `approximate` and skipped unless `--compare-floats` |
+| `date` | `YYYY-MM-DD` |
+| `time` | `HH:MM:SS[.ffffff]`, trailing zeros in the fraction trimmed |
+| `timestamp` | `YYYY-MM-DD HH:MM:SS[.ffffff]`, fraction trimmed |
+| `timestamptz` | converted to UTC, rendered as `timestamp`, no offset suffix |
+| `interval` | `not_comparable` across families; within a family, the engine's own text |
+| `binary` | lowercase hex, no prefix |
+| `uuid` | lowercase, dashed |
+| `string` | bytes as they are. `CHAR(n)` is right-trimmed under `--char-padding trim` (the default, because the two engines disagree about whether the padding exists) |
+| `json` | `not_comparable` by default — object key order and whitespace are not preserved anywhere. `--json-mode text` compares the raw text for anyone who knows their writer is stable |
+| `source_native` | compared as text if both sides are text, else `not_comparable` |
+
+The per-engine SQL that produces each of these belongs in one file per family —
+`recon/dialect_postgres.cpp`, `_mysql.cpp`, `_clickhouse.cpp` — beside the DDL
+renderers that already map the same `LogicalKind` enum. One switch per engine,
+no cross-engine conditionals, so adding an engine cannot perturb an existing one.
+
+Three rules that are already known to be traps: Postgres `numeric` renders
+`10.50` and needs `trim_scale` (PG13+, which is our floor); MySQL `CAST(d AS
+CHAR)` pads to the declared scale and needs the trim done by hand, but only when
+a `.` is present; and ClickHouse `toString(Decimal)` keeps the full scale too.
+Three engines, three different renderings of the same number — which is the
+whole argument for verifying this differentially (§17.11) rather than by reading
+the code.
+
+### 17.5 The comparison engine
+
+**Pushdown digests, merge-joined locally.** Each endpoint computes `md5()` over
+the canonical text *in-engine* and returns `(key columns, key_digest,
+row_digest)` in key order. LightBytes merge-joins the two ordered streams in
+constant memory and re-fetches full values only for keys that actually differ.
+
+The wire cost is ~16 bytes per row instead of the row, which is the difference
+between a comparison you can run against production over a WAN and one you
+cannot. The trade is that it makes §17.4 load-bearing: correctness now depends
+on five engines agreeing on a text rendering, rather than on one local
+implementation. That is a real cost, taken deliberately, and it is why the
+verification plan is differential.
+
+```
+left  ──▶ SELECT key…, md5(key_canon), md5(row_canon) ORDER BY key… ──┐
+                                                                       ├─▶ merge join ─▶ report
+right ──▶ SELECT key…, md5(key_canon), md5(row_canon) ORDER BY key… ──┘    O(1) memory
+```
+
+The join emits five counts — `only_left`, `only_right`, `matched_identical`,
+`matched_differing`, and `duplicate_key` (a key appearing twice on one side,
+which is itself a finding) — plus a bounded sample of keys for each. `--explain`
+then runs the second pass over up to `--max-diffs` differing keys, fetching full
+canonical values from both sides and naming the columns that differ with both
+renderings. That second pass is what makes a report actionable instead of
+alarming.
+
+`recon keys` and `recon rows` are the same engine with a different projection:
+`keys` computes no `row_digest` and answers membership only. `recon all` runs
+schema, then keys, then rows, stopping at the first stage that makes the next
+one meaningless.
+
+**Ordering is by the raw key columns, never by the canonical string.** This is
+the single most consequential detail in the engine. Sorting by the concatenated
+canonical text would put `10:abcdefghij` before `2:ab`, and — far worse — no
+index can serve that ordering, so both engines would sort their entire table on
+every run. Instead each side is told `ORDER BY k1, k2, …` on the real columns,
+which an index can produce, and the merge join compares a `KeyTuple` with a
+**kind-aware comparator**: numeric comparison for integers and decimals, byte
+comparison for strings and binary, ISO-lexical for dates.
+
+The comparator and the engines' `ORDER BY` must agree, or the merge join walks
+straight past matching rows and reports every one of them as missing on *both*
+sides — a total false positive with no error anywhere. Two consequences:
+
+- Text key columns are ordered by bytes: `COLLATE "C"` on Postgres,
+  `COLLATE utf8mb4_bin` on MySQL, native on ClickHouse. The scan **forces** this,
+  so what a column declares is irrelevant — an earlier draft of this section said
+  a non-byte-ordering collation would be refused, which would have refused almost
+  every real Postgres text key for no reason.
+- What cannot be forced is two sides whose bytes are different bytes, and that is
+  the finding: a MySQL column states its charset in the collation name, so a
+  `latin1` key against a UTF-8 peer is caught. A Postgres collation name is a
+  *locale* (`en_US.utf8`) and says nothing about encoding — that is a
+  database-wide property — so no charset is read from it. Reading one anyway
+  yields `en`, which compares unequal to `utf8mb4` and turns every ordinary
+  cross-engine text key into a false warning. That is a bug this has already had.
+- An endpoint with no verified byte-ordering collation (the warehouse sinks) is
+  refused for a text key rather than assumed.
+- The rig for this must contain keys that sort differently under `en_US` and
+  `C` — `a`, `A`, `_a`, `ä`, `Z` — because under any other fixture the bug is
+  invisible. It must also compare a UTF-8 text key on *both* sides: a fixture
+  where only one side is exotic cannot tell a correct charset rule from one that
+  fires on everything, which is how the first version of the rig passed with the
+  rule deliberately broken.
+
+Key ordering also buys `--resume-from <key>` and `--key-range lo:hi` free, so a
+large comparison can be interrupted, chunked, or run in parallel shards by hand.
+
+**Endpoints that cannot order** (CSV, Parquet, anything read as a file) sort
+locally with an external merge sort against the existing `[limits] memory`
+budget, spilling to the scratch directory. **Endpoints that cannot digest**
+return canonical values and LightBytes hashes them in-process — correct, and
+honest about costing the full row on the wire.
+
+**Keyless mode.** With no usable key on either side, `--keyless` sorts by
+`row_digest` itself and merge-joins on that, which answers "do these hold the
+same multiset of rows?" exactly and can name differing rows by content, though
+not by identity. This is the common case for CSV-vs-CSV.
+
+### 17.6 Metrics and custom queries
+
+Aggregate comparison needs none of the above machinery and should not pay for
+it: `count`, `distinct(col)`, `null_count(col)`, `min/max/sum(col)` push down as
+one query per side. Custom pairs are declared, not inferred:
+
+```toml
+[[recon.metric]]
+name    = "revenue_by_day"
+left    = "SELECT d, sum(amount) FROM orders GROUP BY d"
+right   = "SELECT d, SUM(amount) FROM ORDERS GROUP BY d"
+compare = "tolerance:0.01"     # exact | tolerance:X | pct:X
+```
+
+Two rules. A custom query is compared as a *result set* under the same canonical
+rendering as a table, so a one-row aggregate and a thousand-row group-by work
+identically. And a custom metric requires `Capabilities::arbitrary_sql`, so a
+CSV endpoint reports it unavailable rather than half-implementing SQL — unless
+DuckDB is loaded (§17.8), in which case it gains the capability.
+
+### 17.7 Comparing against a live pipeline
+
+A destination that is legitimately behind will report differences that are not
+drift, and a tool that cannot tell those apart gets muted within a week. Recon
+therefore reads the sink's watermark — `ISink::read_watermark()`, already there
+— and the source's current end position before it starts.
+
+Default `--on-lag recheck`: after the first pass, wait for the watermark to
+reach the source position observed at scan start, then re-fetch **only the
+differing keys** on both sides. Differences that resolve are reported as
+`transient (replication lag)`; those that persist are `drift`. The recheck is
+bounded by `--max-diffs`, so it costs a point lookup per key rather than a
+second scan, which is what makes it affordable enough to be the default.
+
+`--at-rest` refuses to run at all unless the pipeline is caught up, for anyone
+who would rather have no answer than a qualified one. A Postgres left side runs
+its whole scan inside one `REPEATABLE READ` transaction regardless, so at
+minimum one side is self-consistent.
+
+### 17.8 File endpoints, and where DuckDB sits
+
+CSV/TSV and Parquet are **in the core binary**. Everything else is DuckDB's, and
+DuckDB is loaded at runtime rather than linked.
+
+*CSV* is a few hundred lines of RFC 4180 with an external merge sort behind it.
+It also carries the one opinionated default worth arguing about: **a CSV has no
+types, and inferring them is how `00123` comes to be compared against `123`.**
+So columns are `string` unless the *other* side has real types, in which case
+its schema is adopted and the CSV is cast to it (`--adopt-schema left|right|none`,
+defaulting to whichever side has `describes_types`). Comparing a CSV against a
+table is the single most common reconciliation there is, and adopting the
+table's types is what makes it give the right answer by default.
+
+*Parquet* earns core inclusion twice over. The thrift codec and the footer
+structures are already in tree for the writer, so the read path is a decode
+loop rather than a new format; and it lets recon read the S3 sink's own output
+back and compare it against the source, which is a self-check nothing else in
+the project can currently perform. Scope is deliberately narrow — flat schemas,
+`PLAIN` and `RLE_DICTIONARY`, snappy/zstd/uncompressed — with a hard error
+naming the encoding for anything else. A recon tool that silently mis-decodes is
+worse than one that refuses.
+
+*DuckDB* covers the tail: xlsx, ndjson, Iceberg, Delta, and SQL over files. It is
+`dlopen`'d through its C API — roughly 200 lines of function-pointer loading —
+rather than linked, which keeps **one artifact per platform** instead of a
+`lightbytes` and a `lightbytes-full` whose users would reliably download the
+wrong one. File formats light up when `libduckdb` is present and a clean error
+names the fix when it is not. No build-time cost, no CI cost.
+
+The honest limit: **a fully static musl binary cannot `dlopen`**, so the static
+artifact tops out at core formats. That is the right trade — the static build
+exists for "drop one file on a box", and the person reconciling an Excel export
+is on a workstation — but it goes in the `--help` output and the endpoint's
+error message, not in a footnote. Two things remain **unverified** and must not
+be stated as fact until a build proves them: that DuckDB static-links on musl at
+all, and that the `excel` extension can be bundled rather than autoloaded from
+`extensions.duckdb.org` (offline hosts are the normal case for this tool).
+
+### 17.9 Surface
+
+```
+lightbytes inspect  --table public.orders [--side left|right] [--json]
+lightbytes recon schema  --table public.orders
+lightbytes recon keys    --table public.orders
+lightbytes recon rows    --table public.orders [--explain] [--max-diffs 100]
+lightbytes recon metrics --table public.orders
+lightbytes recon all     --table public.orders
+```
+
+Endpoints default to the configured pipeline — left is `[source.*]`, right is
+`[sink.*]` — so an existing deployment reconciles with no new configuration at
+all. Otherwise they are declared, or given inline as URIs for ad-hoc use with no
+config file, which reconciliation needs far more than replication does:
+
+```sh
+lightbytes recon rows \
+  --left  'postgres://user@prod/app#public.orders' \
+  --right 'csv:///data/export/orders.csv'
+```
+
+```toml
+[recon.left]
+kind = "postgres"
+dsn  = "postgres://replicator@prod-db:5432/app"
+
+[recon.right]
+kind = "csv"
+path = "/data/export/orders.csv"
+
+[[recon.table]]
+left            = "public.orders"
+right           = "ORDERS"          # name mapping, both directions
+key             = ["order_id"]      # required where the right side declares no PK
+exclude_columns = ["etl_loaded_at"] # destination-only bookkeeping is not drift
+float_tolerance = "1e-9"
+where           = "created_at >= '2026-01-01'"
+```
+
+Output is a human table by default and `--json` for automation. Exit codes
+append to the taxonomy in `error.hpp` — never renumber:
+
+- `21 recon_mismatch` — the comparison ran and found differences.
+- `22 recon_incomparable` — it could not run: keys disagree, or a compared
+  column is `not_comparable` and `--force` was not given.
+
+The split matters operationally. "Found differences" and "could not tell you"
+are different alerts, and a monitoring script that cannot distinguish them will
+treat the second as the first exactly once.
+
+### 17.10 Non-goals
+
+**Recon never writes to either side.** Invariant 6 is not suspended because the
+verb sounds administrative. `--emit-repair-sql` prints statements for a human to
+read and run; nothing applies them. A tool that both decides what is wrong and
+fixes it has no independent check on its own canonicalisation, and §17.4 is
+precisely the part most likely to be wrong.
+
+Also out: distributed execution, fuzzy or approximate matching, and comparing
+against a point in the past that neither endpoint retains.
+
+### 17.11 How this gets verified
+
+The canonicalisation matrix is a set of claims about five engines, and this
+project's record is that claims of that shape are wrong until executed. So:
+
+1. **Differential canonicalisation.** One hostile fixture — negative zero,
+   `10.50`, `1e-7`, empty string vs NULL, `CHAR(10)` padding, four-byte UTF-8,
+   embedded delimiters and backslashes, `DATETIME(3)`, a pre-1900 date, a
+   1970-boundary timestamp in three zones — loaded into Postgres, MySQL and
+   ClickHouse. Every engine's `md5(row_canon)` must equal every other's **and**
+   must equal one computed independently in Python. Agreeing with ourselves is
+   not evidence; that is the pyarrow/pyjwt rule applied here.
+2. **`run_recon_schema_rig.sh`** — PG↔PG, PG↔MySQL, PG↔ClickHouse over a table
+   built to hit every verdict in §17.3, asserting the verdict *and* the exit
+   code.
+3. **`run_recon_data_rig.sh`** — replicate a table with the real pipeline,
+   assert recon finds zero differences; then update *n* rows, delete *m* and
+   insert *k* directly on the destination, and assert recon names exactly those
+   keys in exactly those categories. Both halves are mandatory: a recon that
+   always answers "identical" passes the first one.
+4. **The collation trap**, as its own phase, with the key set from §17.5.
+   Removing the byte-ordering clause must fail the rig.
+5. **Lag versus drift.** Recon a pipeline mid-stream and assert the differences
+   classify as `transient`; stop the pipeline, corrupt a row, assert `drift`.
+6. **Self-check.** Publish a table through the S3 sink, then recon the source
+   against the resulting Parquet. This uses the tool against its own output and
+   would have caught the `session_token` and `_LB_UNCHANGED` classes of bug from
+   the outside.
+- SIMD: github.com/google/highway · simdjson.org · lemire.me (UTF-8, number parsing, integer decoding) · rigtorp.se/ringbuffer

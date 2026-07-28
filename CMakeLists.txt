@@ -98,6 +98,15 @@ add_library(lb_core
   src/lb/pivot.cpp
   src/lb/position.cpp
   src/lb/recovery.cpp
+  src/lb/recon/compat.cpp
+  src/lb/recon/endpoint.cpp
+  src/lb/recon/endpoint_clickhouse.cpp
+  src/lb/recon/endpoint_mysql.cpp
+  src/lb/recon/endpoint_postgres.cpp
+  src/lb/recon/native_types.cpp
+  src/lb/recon/report.cpp
+  src/lb/recon/run.cpp
+  src/lb/recon/schema_diff.cpp
   src/lb/relation.cpp
   src/lb/source/pg_types.cpp
   src/lb/source/postgres.cpp
@@ -189,6 +198,9 @@ if(LB_BUILD_TESTS)
     tests/test_snowflake_auth.cpp
     tests/test_iceberg_sink.cpp
     tests/test_iceberg_locate.cpp
+    tests/test_recon_compat.cpp
+    tests/test_recon_native_types.cpp
+    tests/test_recon_schema.cpp
   )
   target_link_libraries(lightbytes_tests PRIVATE lb_core)
   add_test(NAME unit COMMAND lightbytes_tests)

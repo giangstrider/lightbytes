@@ -87,6 +87,11 @@ jobs:
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_resync_rig.sh ./build/lightbytes
       - name: Invalidation rig — recover from a lost slot (postgres:${{ matrix.pg }})
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_invalidation_rig.sh ./build/lightbytes
+      # Runs across the whole matrix because it reads pg_attribute, pg_collation
+      # and the replica-identity index — catalog surface that has moved between
+      # versions before, which is how `status` came to be broken on PG16 alone.
+      - name: Recon schema rig — inspect and compare schemas (postgres:${{ matrix.pg }})
+        run: PG_VERSION=${{ matrix.pg }} tests/integration/run_recon_schema_rig.sh ./build/lightbytes
       # Needs real history to check out the previous revision from, so it cannot
       # run on the default shallow clone.
       - name: Fetch history for the upgrade rig

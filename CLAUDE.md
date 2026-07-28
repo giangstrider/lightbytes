@@ -253,6 +253,17 @@ that the kill actually interrupted something.
   invariant 2 used as a synchronisation primitive. Take the table lock FIRST
   though: an apply transaction already in flight holds the table and is on its
   way to the row, so grabbing the row first deadlocks against it.
+- **A resync's sink drops most of the stream, and the position it records for the
+  dropped part must still be in the source's own space.** `PostgresSink::apply`
+  has a path for "this apply group contains nothing of mine" — reached almost
+  only during a resync, where every published relation arrives and all but one
+  are filtered out. It recorded a bare `Position::pg(stream_watermark)` whatever
+  the source was, so a MySQL resync tried to write a `pg_lsn` over a
+  `mysql_binlog` watermark and the kind guard killed the catch-up. It needs the
+  live pipeline to touch *another* table inside the catch-up window, so it fires
+  on a loaded CI runner and not on a laptop; the rig now forces the condition
+  with a writer that touches only the unresynced table. Third instance of the
+  same root cause — a position is a number *plus the space it lives in*.
 - **Never compare positions of different kinds, and never store one where another is
   expected.** A MySQL binlog ordinal written into `apply_progress.last_applied_commit_lsn`
   reads back as a Postgres LSN, and the sink's replay guard then drops every row whose

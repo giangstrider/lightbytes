@@ -162,16 +162,48 @@ sleep 2
 kill -0 "${PIPE_PID}" 2>/dev/null || { cat "${WORKDIR}/pipe.log"; fail "pipeline died at startup"; }
 (
   for i in $(seq 1 40); do
-    docker exec -i "${SRC}" mysql -ulb -plbpass -D app -e "
-      INSERT INTO orders VALUES (${ROWS} + ${i}, ${i}, 'live-${i}', NOW(3));
-      UPDATE orders SET total = total + 1 WHERE id = $(( 100 + i ));
-      INSERT INTO other VALUES (10000 + ${i}, 'live-${i}');" >/dev/null 2>&1 || true
+    # Alternate between "both tables" and "the UNRESYNCED table only".
+    #
+    # The second shape is the one that matters and it used to happen only by
+    # luck. A resync's sink drops every relation but one, so a transaction
+    # touching only `other` produces an apply group with nothing in it for the
+    # sink — the path that records a position with no data beside it. That path
+    # recorded a bare Postgres LSN regardless of source, so against a MySQL
+    # watermark it was refused and the catch-up died. Writing to both tables in
+    # one statement, as this loop used to, almost always left something of ours
+    # in the group and hid it; CI found it on a slower runner.
+    if [ $(( i % 2 )) -eq 0 ]; then
+      docker exec -i "${SRC}" mysql -ulb -plbpass -D app -e "
+        INSERT INTO other VALUES (10000 + ${i}, 'live-${i}');" >/dev/null 2>&1 || true
+    else
+      docker exec -i "${SRC}" mysql -ulb -plbpass -D app -e "
+        INSERT INTO orders VALUES (${ROWS} + ${i}, ${i}, 'live-${i}', NOW(3));
+        UPDATE orders SET total = total + 1 WHERE id = $(( 100 + i ));" >/dev/null 2>&1 || true
+    fi
     sleep 0.2
   done
 ) &
 writer=$!
+# A second writer that touches ONLY the unresynced table, with no pause, for the
+# whole resync. Between the shadow's consistent point and the end of catch-up
+# there must be at least one transaction the resync sink drops entirely — that is
+# the apply group with no data of ours in it, and it is the only way to reach the
+# "record a position with nothing beside it" path. Left to chance it fires on a
+# slow CI runner and not on a developer's laptop, which is how it shipped.
+(
+  for j in $(seq 1 400); do
+    docker exec -i "${SRC}" mysql -ulb -plbpass -D app -e "
+      INSERT INTO other VALUES (900000 + ${j}, 'other-only-${j}');" >/dev/null 2>&1 || true
+  done
+) &
+other_writer=$!
+
 out=$("${BIN}" resync --config "${WORKDIR}/pipe.toml" --table app.orders --workers 4 \
-        --rows-per-partition 4000 --verbose 2>&1) || { echo "${out}"; fail "resync exited non-zero"; }
+        --rows-per-partition 4000 --verbose 2>&1) || {
+  kill "${other_writer}" 2>/dev/null || true
+  echo "${out}"; fail "resync exited non-zero"; }
+kill "${other_writer}" 2>/dev/null || true
+wait "${other_writer}" 2>/dev/null || true
 echo "${out}" | sed 's/^/   | /'
 wait "${writer}" 2>/dev/null || true
 

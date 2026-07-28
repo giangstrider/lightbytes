@@ -32,6 +32,10 @@ struct CheckResult {
 // derives the process exit code from the first failure.
 std::vector<CheckResult> run_preflights(const Config& cfg, bool offline);
 
+// The sink half, on its own: identical for every source, so a source's own preflights
+// append these rather than reimplementing them.
+void check_sinks(const Config& cfg, std::vector<CheckResult>& out);
+
 int exit_code_for(const std::vector<CheckResult>& results);
 
 // Glob-style table pattern match: '*' matches any run of characters

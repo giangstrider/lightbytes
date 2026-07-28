@@ -9,8 +9,16 @@
 #include "lb/config.hpp"
 #include "lb/error.hpp"
 #include "lb/lsn.hpp"
+#include "lb/position.hpp"
 
 namespace lb {
+
+namespace source {
+class ISource;
+}
+namespace sink {
+class ISink;
+}
 
 // Resync catch-up mode (DESIGN §7): the same receive-and-apply loop, but reading
 // from the resync slot under its own progress row and applying exactly one
@@ -29,7 +37,9 @@ struct PipelineStats {
   std::uint64_t batches_applied = 0;
   std::uint64_t rows_in = 0;
   std::uint64_t rows_applied = 0;
-  Lsn watermark;
+  // The source's own position, kind and all. Not an Lsn: a MySQL ordinal stored as one
+  // reads back as a Postgres LSN and silently satisfies the replay guard.
+  Position watermark;
   // Startup found the slot's WAL gone and rebuilt from a fresh one before
   // streaming (recovery.hpp).
   bool recovered = false;
@@ -61,5 +71,20 @@ struct PipelineOptions {
 std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
                                                  const PipelineOptions& opts,
                                                  const std::atomic<bool>& stop);
+
+// The receive-and-apply loop with the source and sink injected: poll, seal, group
+// commit, apply, acknowledge, and the idle path that keeps a quiet source from
+// pinning its log. `run_pipeline` builds the real pair and calls this.
+//
+// Exposed because the loop is where the ordering rules live — apply before
+// acknowledge, and never report a position while the source still holds rows — and
+// those are worth testing against fakes rather than only against Postgres.
+// `stats` is passed in so a caller that already read a watermark (or recovered)
+// can seed it.
+std::expected<PipelineStats, Error> run_pipeline_loop(source::ISource& source, sink::ISink& sink,
+                                                     const PipelineOptions& opts,
+                                                     const std::atomic<bool>& stop,
+                                                     Position catch_up_target,
+                                                     PipelineStats stats);
 
 }  // namespace lb

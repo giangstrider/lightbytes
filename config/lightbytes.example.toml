@@ -1,6 +1,15 @@
 # LightBytes pipeline configuration — see DESIGN.md §12.
 # A 20-line config replicates a database; defaults are the product.
 
+# [pipeline]
+# The name this pipeline is known by in the destination: the key for its
+# progress row, its snapshot ledger, `status`, and the heartbeat. Defaults to
+# the replication slot name, which is what you want unless you are running a
+# source that has no slot. Changing it on a pipeline that has already run points
+# it at a key with no progress row — `check` refuses that rather than letting it
+# re-snapshot everything.
+# name = "orders_prod"
+
 [source.postgres]
 dsn         = "postgres://replicator@prod-db:5432/app"
 publication = "lightbytes_pub"
@@ -44,3 +53,64 @@ interval = "30s"
 # destroys nothing. "fail" stops with the remediation instead.
 [recovery]
 on_slot_invalidation = "resnapshot"
+
+# [sink.s3]
+# Publishes a change journal as Parquet, plus one small progress object. There is
+# no transaction spanning the two, so the reader deduplicates — see the contract
+# at the top of src/lb/sink/s3.hpp before writing a consumer.
+# bucket   = "acme-cdc"
+# prefix   = "lightbytes/"
+# region   = "eu-west-1"
+# endpoint = ""            # set for MinIO or another S3-compatible service
+# addressing = "auto"      # auto | path | virtual; "auto" = path when endpoint is set
+# access_key_id     = ""   # falls back to AWS_ACCESS_KEY_ID
+# secret_access_key = ""   # falls back to AWS_SECRET_ACCESS_KEY
+
+# [sink.clickhouse]
+# A ReplacingMergeTree per table, versioned by the commit position, so the engine
+# does the deduplication a MERGE would do explicitly. Needs ClickHouse 23.2+ for
+# the is_deleted flag.
+# url      = "http://clickhouse:8123"
+# database = "cdc"
+# user     = "default"
+# password = ""            # falls back to LB_CLICKHOUSE_PASSWORD
+
+# ---------------------------------------------------------------------------
+# EXPERIMENTAL sinks. Both are built and unit-tested — every statement they
+# generate, every request payload (cross-checked against Python's json), the
+# Parquet journal (read back by pyarrow), the JWT (validated by pyjwt) and the
+# deterministic file and job names. Neither has ever exchanged a single HTTP
+# request with the real service. `run` will start them and print a warning.
+#
+# Exactly one [sink.*] table may be configured: whichever is applied, the others
+# would be silently ignored, so more than one is refused at startup.
+# ---------------------------------------------------------------------------
+
+# [sink.bigquery]
+# project = "acme-prod"
+# dataset = "cdc"
+# # Or set GOOGLE_APPLICATION_CREDENTIALS.
+# credentials_file = "/etc/lightbytes/service-account.json"
+# # Must be in the same region as the dataset: a load job across regions fails,
+# # and the error names neither the bucket nor the dataset.
+# staging_bucket = "acme-lightbytes-staging"
+# staging_prefix = "lightbytes/"
+# # The journal is uploaded through GCS's S3-compatible XML API, which
+# # authenticates with an HMAC key rather than the service account. Or set
+# # LB_GCS_ACCESS_KEY / LB_GCS_SECRET_KEY.
+# hmac_access_key = "GOOG1E..."
+# hmac_secret_key = "..."
+
+# [sink.databricks]
+# workspace_url = "https://dbc-1234abcd-5678.cloud.databricks.com"
+# # The SQL Statement Execution API runs statements on a named warehouse and has
+# # no default.
+# warehouse_id = "abc123def456"
+# catalog = "main"
+# schema  = "cdc"
+# # Or set LB_DATABRICKS_TOKEN.
+# token = "dapi..."
+# # A Unity Catalog volume. COPY INTO reads the staged journal from here, and
+# # Delta's file-name idempotence makes the path load-bearing rather than
+# # cosmetic.
+# volume_path = "/Volumes/main/cdc/lightbytes_staging"

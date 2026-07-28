@@ -2,9 +2,11 @@
 
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <string>
 
 #include "lb/error.hpp"
+#include "lb/sink/jwt.hpp"
 
 namespace lb::sink {
 
@@ -25,11 +27,13 @@ class SnowflakeJwt {
                                                       std::string account, std::string user,
                                                       const std::string& passphrase = {});
 
-  SnowflakeJwt(SnowflakeJwt&&) noexcept;
-  SnowflakeJwt& operator=(SnowflakeJwt&&) noexcept;
+  // Move-only, and now defaulted: `RsaSigner` owns the key, so there is no raw EVP_PKEY
+  // left here to hand-manage.
+  SnowflakeJwt(SnowflakeJwt&&) noexcept = default;
+  SnowflakeJwt& operator=(SnowflakeJwt&&) noexcept = default;
   SnowflakeJwt(const SnowflakeJwt&) = delete;
   SnowflakeJwt& operator=(const SnowflakeJwt&) = delete;
-  ~SnowflakeJwt();
+  ~SnowflakeJwt() = default;
 
   // "SHA256:<base64>" — the fingerprint Snowflake shows in
   // DESCRIBE USER ... rsa_public_key_fp.
@@ -45,14 +49,13 @@ class SnowflakeJwt {
  private:
   SnowflakeJwt() = default;
 
-  void* key_ = nullptr;  // EVP_PKEY*
+  // The EVP code lives in `RsaSigner` (jwt.hpp) because BigQuery needs the same
+  // primitive with a different claim set. What stays here is Snowflake's own claim
+  // shape, which is the part nothing else shares.
+  std::optional<RsaSigner> signer_;
   std::string fingerprint_;
   std::string issuer_;
   std::string subject_;
 };
-
-// base64url without padding, as JWT requires.
-std::string base64url_encode(std::string_view data);
-std::string base64_encode(std::string_view data);
 
 }  // namespace lb::sink

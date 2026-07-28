@@ -90,7 +90,7 @@ std::expected<RecoveryStats, Error> recover_from_invalidation(const Config& cfg,
         Error{ErrorClass::config, "slot-invalidation recovery targets [sink.postgres] only"});
   }
 
-  auto src = pg::Conn::connect(cfg.source.dsn, ErrorClass::source_connectivity);
+  auto src = pg::Conn::connect(cfg.pg_source().dsn, ErrorClass::source_connectivity);
   if (!src) return std::unexpected(src.error());
   auto dst = pg::Conn::connect(cfg.sink_postgres->dsn, ErrorClass::sink_connectivity);
   if (!dst) return std::unexpected(dst.error());
@@ -101,7 +101,7 @@ std::expected<RecoveryStats, Error> recover_from_invalidation(const Config& cfg,
   auto tables = src->query(
       "SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = $1 "
       "ORDER BY 1, 2",
-      {cfg.source.publication});
+      {cfg.pg_source().publication});
   if (!tables) return std::unexpected(tables.error());
   std::vector<std::string> todo;
   for (int i = 0; i < tables->rows(); ++i) {
@@ -111,31 +111,31 @@ std::expected<RecoveryStats, Error> recover_from_invalidation(const Config& cfg,
   }
   if (todo.empty()) {
     return std::unexpected(Error{ErrorClass::source_privilege,
-                                 "publication '" + cfg.source.publication +
+                                 "publication '" + cfg.pg_source().publication +
                                      "' covers no selected tables; there is nothing to rebuild"});
   }
 
   // --- 1. a slot we can actually stream from -------------------------------
-  auto slot_conn = pg::ReplicationStream::connect(cfg.source.dsn);
+  auto slot_conn = pg::ReplicationStream::connect(cfg.pg_source().dsn);
   if (!slot_conn) return std::unexpected(slot_conn.error());
   {
-    auto facts = read_slot_facts(*src, cfg.source.slot);
+    auto facts = read_slot_facts(*src, cfg.pg_source().slot);
     if (!facts) return std::unexpected(facts.error());
     if (facts->exists) {
-      if (auto r = slot_conn->drop_slot(cfg.source.slot); !r) {
+      if (auto r = slot_conn->drop_slot(cfg.pg_source().slot); !r) {
         return std::unexpected(Error{
             ErrorClass::slot,
-            "could not drop the invalidated slot '" + cfg.source.slot + "': " + r.error().message +
+            "could not drop the invalidated slot '" + cfg.pg_source().slot + "': " + r.error().message +
                 " — if another process holds it, stop that first"});
       }
     }
   }
-  auto fresh = slot_conn->ensure_slot(cfg.source.slot);
+  auto fresh = slot_conn->ensure_slot(cfg.pg_source().slot);
   if (!fresh) return std::unexpected(fresh.error());
   stats.new_start = fresh->consistent_point;
   if (verbose) {
     std::printf("recovery: new slot '%s' at %s; rebuilding %zu table(s)\n",
-                cfg.source.slot.c_str(), stats.new_start.to_string().c_str(), todo.size());
+                cfg.pg_source().slot.c_str(), stats.new_start.to_string().c_str(), todo.size());
   }
   // From here the WAL we need is pinned, so releasing the exported snapshot's
   // xmin costs nothing and unblocks vacuum for what may be a long rebuild.
@@ -181,10 +181,12 @@ std::expected<RecoveryStats, Error> recover_from_invalidation(const Config& cfg,
   // so it is past anything that was ever applied — but the intent here is "this
   // is the truth now", not "raise it if higher".
   if (auto r = dst->query(
-          "INSERT INTO lightbytes.apply_progress (pipeline_id, last_applied_commit_lsn) "
-          "VALUES ($1, $2::pg_lsn) ON CONFLICT (pipeline_id) DO UPDATE SET "
-          "  last_applied_commit_lsn = EXCLUDED.last_applied_commit_lsn, updated_at = now()",
-          {cfg.source.slot, stats.new_start.to_string()});
+          "INSERT INTO lightbytes.apply_progress "
+          "  (pipeline_id, last_applied_commit_lsn, position_kind, last_applied_position) "
+          "VALUES ($1, $2::pg_lsn, 1, $2) ON CONFLICT (pipeline_id) DO UPDATE SET "
+          "  last_applied_commit_lsn = EXCLUDED.last_applied_commit_lsn, "
+          "  last_applied_position = EXCLUDED.last_applied_position, updated_at = now()",
+          {cfg.pipeline_id(), stats.new_start.to_string()});
       !r) {
     return std::unexpected(r.error());
   }

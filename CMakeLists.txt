@@ -71,19 +71,52 @@ add_library(lb_core
   src/lb/metrics.cpp
   src/lb/batch.cpp
   src/lb/drain.cpp
+  src/lb/format/avro.cpp
+  src/lb/iceberg/catalog.cpp
+  src/lb/iceberg/metadata.cpp
+  src/lb/format/json.cpp
   src/lb/format/parquet.cpp
   src/lb/format/thrift.cpp
   src/lb/heartbeat.cpp
   src/lb/http.cpp
+  src/lb/mysql/binlog_stream.cpp
+  src/lb/mysql/conn.cpp
+  src/lb/mysql/gtid.cpp
+  src/lb/mysql_binlog/event.cpp
+  src/lb/mysql_binlog/rows.cpp
+  src/lb/mysql_binlog/types.cpp
+  src/lb/mysql/preflight.cpp
+  src/lb/mysql/resync.cpp
+  src/lb/mysql/snapshot.cpp
+  src/lb/mysql/protocol.cpp
+  src/lb/mysql/status.cpp
+  src/lb/mysql/source.cpp
   src/lb/pg/conn.cpp
   src/lb/pg/replication.cpp
   src/lb/pipeline.cpp
   src/lb/pivot.cpp
+  src/lb/position.cpp
   src/lb/recovery.cpp
   src/lb/relation.cpp
+  src/lb/source/pg_types.cpp
+  src/lb/source/postgres.cpp
+  src/lb/source/postgres_ops.cpp
   src/lb/resync.cpp
   src/lb/sink/postgres.cpp
+  src/lb/sink/sink.cpp
   src/lb/net/http.cpp
+  src/lb/net/tcp.cpp
+  src/lb/net/tls.cpp
+  src/lb/sink/clickhouse.cpp
+  src/lb/sink/bigquery.cpp
+  src/lb/sink/databricks.cpp
+  src/lb/sink/databricks_sql.cpp
+  src/lb/sink/bigquery_sql.cpp
+  src/lb/sink/gcp_auth.cpp
+  src/lb/sink/journal.cpp
+  src/lb/sink/jwt.cpp
+  src/lb/sink/s3.cpp
+  src/lb/sink/s3_client.cpp
   src/lb/sink/sigv4.cpp
   src/lb/sink/snowflake.cpp
   src/lb/sink/snowflake_auth.cpp
@@ -94,7 +127,7 @@ add_library(lb_core
   src/lb/pgoutput/parser.cpp
 )
 target_include_directories(lb_core PUBLIC src)
-target_link_libraries(lb_core PUBLIC tomlplusplus::tomlplusplus PostgreSQL::PostgreSQL ${ZSTD_LIB} OpenSSL::Crypto CURL::libcurl)
+target_link_libraries(lb_core PUBLIC tomlplusplus::tomlplusplus PostgreSQL::PostgreSQL ${ZSTD_LIB} OpenSSL::Crypto OpenSSL::SSL CURL::libcurl)
 if(ZSTD_INCLUDE)
   target_include_directories(lb_core PUBLIC ${ZSTD_INCLUDE})
 endif()
@@ -128,6 +161,22 @@ if(LB_BUILD_TESTS)
     tests/test_pgoutput_frame.cpp
     tests/test_pgoutput_parser.cpp
     tests/test_pivot.cpp
+    tests/test_sink_dedup.cpp
+    tests/test_logical_types.cpp
+    tests/test_position.cpp
+    tests/test_pipeline_loop.cpp
+    tests/test_http.cpp
+    tests/test_json.cpp
+    tests/test_s3_client.cpp
+    tests/test_journal.cpp
+    tests/test_s3_sink.cpp
+    tests/test_clickhouse.cpp
+    tests/test_mysql_protocol.cpp
+    tests/test_avro.cpp
+    tests/test_iceberg_metadata.cpp
+    tests/test_warehouse_sinks.cpp
+    tests/test_mysql_assess.cpp
+    tests/test_mysql_gtid.cpp
     tests/test_drain.cpp
     tests/test_heartbeat.cpp
     tests/test_resync.cpp
@@ -142,8 +191,10 @@ if(LB_BUILD_TESTS)
 endif()
 
 if(LB_FUZZ)
-  add_executable(fuzz_pgoutput fuzz/fuzz_pgoutput.cpp)
-  target_link_libraries(fuzz_pgoutput PRIVATE lb_core)
-  target_compile_options(fuzz_pgoutput PRIVATE -fsanitize=fuzzer,address,undefined -g)
-  target_link_options(fuzz_pgoutput PRIVATE -fsanitize=fuzzer,address,undefined)
+  foreach(target pgoutput json mysql_packet)
+    add_executable(fuzz_${target} fuzz/fuzz_${target}.cpp)
+    target_link_libraries(fuzz_${target} PRIVATE lb_core)
+    target_compile_options(fuzz_${target} PRIVATE -fsanitize=fuzzer,address,undefined -g)
+    target_link_options(fuzz_${target} PRIVATE -fsanitize=fuzzer,address,undefined)
+  endforeach()
 endif()

@@ -1,6 +1,7 @@
 #include "lb/sink/snowflake_auth.hpp"
 
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -62,10 +63,20 @@ LB_TEST(jwt_verifies_against_pyjwt) {
   LB_CHECK(jwt.has_value());
   if (!jwt) return;
 
+  // A fixed vector keeps the claim assertions deterministic, so expiry is
+  // switched off below: whether a 2023 token is still valid today is not
+  // something this project implements. That the lifetime is applied correctly is
+  // asserted directly on `exp`, and a freshly minted token is put through
+  // pyjwt's default validation at the end of this test.
   const std::int64_t iat = 1700000000;
   const auto token = jwt->sign(iat, 3540);
   LB_CHECK(token.has_value());
   if (!token) return;
+
+  const auto now = static_cast<std::int64_t>(std::time(nullptr));
+  const auto live_token = jwt->sign(now, 3540);
+  LB_CHECK(live_token.has_value());
+  if (!live_token) return;
 
   const std::string script =
       std::string(python) + " -c \""
@@ -79,11 +90,15 @@ LB_TEST(jwt_verifies_against_pyjwt) {
       "from cryptography.hazmat.primitives.hashes import Hash, SHA256;"
       "h = Hash(SHA256()); h.update(pub);"
       "fp = 'SHA256:' + base64.b64encode(h.finalize()).decode();"
-      "c = J.decode('" + *token + "', k.public_key(), algorithms=['RS256']);"
+      "c = J.decode('" + *token + "', k.public_key(), algorithms=['RS256'],"
+      "  options={'verify_exp': False});"
       "assert c['iss'] == 'ACME-PROD.LIGHTBYTES.' + fp, (c['iss'], fp);"
       "assert c['sub'] == 'ACME-PROD.LIGHTBYTES', c['sub'];"
       "assert c['iat'] == " + std::to_string(iat) + ", c['iat'];"
       "assert c['exp'] == " + std::to_string(iat + 3540) + ", c['exp'];"
+      // A token minted now must satisfy a verifier's default rules, expiry
+      // included — that is what Snowflake will actually do with it.
+      "J.decode('" + *live_token + "', k.public_key(), algorithms=['RS256']);"
       "print('pyjwt-ok')\" 2>&1";
 
   std::string output;

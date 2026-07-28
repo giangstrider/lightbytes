@@ -60,7 +60,7 @@ void check_publication(const pg::Conn& conn, const Config& cfg, std::vector<Chec
   const auto pub = conn.query(
       "SELECT puballtables, pubinsert, pubupdate, pubdelete "
       "FROM pg_publication WHERE pubname = $1",
-      {cfg.source.publication});
+      {cfg.pg_source().publication});
   if (!pub) {
     add(out, CheckStatus::fail, "publication exists", pub.error().message,
         ErrorClass::source_privilege);
@@ -68,12 +68,12 @@ void check_publication(const pg::Conn& conn, const Config& cfg, std::vector<Chec
   }
   if (pub->rows() == 0) {
     add(out, CheckStatus::fail, "publication exists",
-        "publication '" + cfg.source.publication +
+        "publication '" + cfg.pg_source().publication +
             "' not found — create it or run `lightbytes setup-source` (v0.4)",
         ErrorClass::source_privilege);
     return;
   }
-  add(out, CheckStatus::pass, "publication exists", cfg.source.publication);
+  add(out, CheckStatus::pass, "publication exists", cfg.pg_source().publication);
 
   // Coverage: every selected table that exists on the source should be in the
   // publication. (Column-list/row-filter reconciliation lands with setup-source.)
@@ -84,7 +84,7 @@ void check_publication(const pg::Conn& conn, const Config& cfg, std::vector<Chec
       "  AND n.nspname NOT LIKE 'pg_%'");
   const auto published = conn.query(
       "SELECT schemaname || '.' || tablename FROM pg_publication_tables WHERE pubname = $1",
-      {cfg.source.publication});
+      {cfg.pg_source().publication});
   if (!tables || !published) {
     add(out, CheckStatus::warn, "publication covers [tables]", "could not enumerate tables");
     return;
@@ -134,7 +134,7 @@ void check_replica_identities(const pg::Conn& conn, const Config& cfg,
       "JOIN pg_namespace n ON n.nspname = pt.schemaname "
       "JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = pt.tablename "
       "WHERE pt.pubname = $1",
-      {cfg.source.publication});
+      {cfg.pg_source().publication});
   if (!res) {
     add(out, CheckStatus::warn, "replica identities valid", res.error().message);
     return;
@@ -167,9 +167,9 @@ void check_replica_identities(const pg::Conn& conn, const Config& cfg,
 void check_slot_capacity(const pg::Conn& conn, const Config& cfg,
                          std::vector<CheckResult>& out) {
   const auto existing = conn.query(
-      "SELECT slot_name FROM pg_replication_slots WHERE slot_name = $1", {cfg.source.slot});
+      "SELECT slot_name FROM pg_replication_slots WHERE slot_name = $1", {cfg.pg_source().slot});
   if (existing && existing->rows() > 0) {
-    add(out, CheckStatus::pass, "replication slot", "slot '" + cfg.source.slot + "' exists");
+    add(out, CheckStatus::pass, "replication slot", "slot '" + cfg.pg_source().slot + "' exists");
   } else {
     const auto max_slots = conn.query_value("SHOW max_replication_slots");
     const auto used = conn.query_value("SELECT count(*)::text FROM pg_replication_slots");
@@ -198,6 +198,44 @@ void check_wal_keep_size(const pg::Conn& conn, std::vector<CheckResult>& out) {
   } else {
     add(out, CheckStatus::pass, "max_slot_wal_keep_size", std::string(*v));
   }
+}
+
+// Everything in the destination is keyed by pipeline_id, and that key defaults
+// to the slot name. Setting `pipeline.name` on a pipeline that has already run
+// therefore points it at a key that does not exist yet, and "no progress row"
+// reads as "fresh pipeline, needs a snapshot" — a silent full re-copy rather than
+// an error. Cheap to detect, so detect it.
+void check_pipeline_identity(const pg::Conn& sink, const Config& cfg,
+                             std::vector<CheckResult>& out) {
+  if (cfg.pipeline.name.empty() || cfg.pipeline.name == cfg.pg_source().slot) {
+    add(out, CheckStatus::skip, "pipeline identity", "keyed by the slot name");
+    return;
+  }
+  auto res = sink.query(
+      "SELECT pipeline_id FROM lightbytes.apply_progress WHERE pipeline_id = ANY($1::text[])",
+      {"{" + cfg.pipeline.name + "," + cfg.pg_source().slot + "}"});
+  if (!res) {
+    // No metadata schema yet is the normal state before the first run.
+    add(out, CheckStatus::skip, "pipeline identity", "no progress table yet");
+    return;
+  }
+  bool has_name = false, has_slot = false;
+  for (std::size_t i = 0; i < res->rows(); ++i) {
+    const auto id = res->get(i, 0);
+    if (id == cfg.pipeline.name) has_name = true;
+    if (id == cfg.pg_source().slot) has_slot = true;
+  }
+  if (!has_name && has_slot) {
+    add(out, CheckStatus::fail, "pipeline identity",
+        "pipeline.name = '" + cfg.pipeline.name + "' has no progress row, but '" +
+            cfg.pg_source().slot +
+            "' does: this pipeline has run under the slot name and renaming it now "
+            "would be read as a fresh pipeline and re-snapshot everything. Either drop "
+            "pipeline.name, or rename the existing row's pipeline_id to match",
+        ErrorClass::config);
+    return;
+  }
+  add(out, CheckStatus::pass, "pipeline identity", cfg.pipeline_id());
 }
 
 void check_heartbeat(const pg::Conn& conn, const Config& cfg, std::vector<CheckResult>& out) {
@@ -262,7 +300,7 @@ std::vector<CheckResult> run_preflights(const Config& cfg, bool offline) {
   }
 
   // -- source --
-  auto source = pg::Conn::connect(cfg.source.dsn, ErrorClass::source_connectivity);
+  auto source = pg::Conn::connect(cfg.pg_source().dsn, ErrorClass::source_connectivity);
   if (!source) {
     add(out, CheckStatus::fail, "source reachable", source.error().message,
         ErrorClass::source_connectivity);
@@ -285,7 +323,12 @@ std::vector<CheckResult> run_preflights(const Config& cfg, bool offline) {
   check_wal_keep_size(*source, out);
   check_heartbeat(*source, cfg, out);
 
-  // -- sinks --
+  check_sinks(cfg, out);
+
+  return out;
+}
+
+void check_sinks(const Config& cfg, std::vector<CheckResult>& out) {
   if (cfg.sink_postgres) {
     auto sink = pg::Conn::connect(cfg.sink_postgres->dsn, ErrorClass::sink_connectivity);
     if (!sink) {
@@ -297,13 +340,25 @@ std::vector<CheckResult> run_preflights(const Config& cfg, bool offline) {
           "PostgreSQL " + std::to_string(sink_version / 10000) +
               (sink_version >= 150000 ? " (MERGE fast path)"
                                       : " (PG13/14: ON CONFLICT fallback path)"));
+      check_pipeline_identity(*sink, cfg, out);
     }
   }
   if (cfg.sink_snowflake) {
-    add(out, CheckStatus::skip, "snowflake sink reachable", "sink lands in v0.3");
+    add(out, CheckStatus::skip, "snowflake sink reachable",
+        "EXPERIMENTAL: never run against a live account, so there is nothing to reach");
   }
-
-  return out;
+  // The S3 and ClickHouse sinks have no preflight yet. Saying so is the point: a
+  // silently-absent check reads as a passing one.
+  if (cfg.sink_s3) {
+    add(out, CheckStatus::skip, "s3 sink reachable",
+        "no preflight yet; `run` fails loudly on unreachable or read-only credentials "
+        "when it writes the initial progress object");
+  }
+  if (cfg.sink_clickhouse) {
+    add(out, CheckStatus::skip, "clickhouse sink reachable",
+        "no preflight yet; `run` fails loudly if the server is unreachable or older than "
+        "23.2 (ReplacingMergeTree's is_deleted column)");
+  }
 }
 
 int exit_code_for(const std::vector<CheckResult>& results) {

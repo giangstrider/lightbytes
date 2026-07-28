@@ -24,7 +24,11 @@ RESTARTS=${RESTARTS:-5}
 WORKDIR=$(mktemp -d)
 
 cleanup() {
-  docker rm -f "${SRC}" "${DST}" >/dev/null 2>&1 || true
+  # -v removes each container's anonymous data volume too. Without it every rig run
+  # leaves a Postgres or MySQL data directory behind: 416 of them, 34.5 GB, was enough
+  # to make every subsequent rig fail with "postgres never became ready" — which reads
+  # as a broken pipeline rather than a full disk.
+  docker rm -f -v "${SRC}" "${DST}" >/dev/null 2>&1 || true
   rm -rf "${WORKDIR}"
 }
 trap cleanup EXIT
@@ -50,11 +54,19 @@ done
 
 say "provisioning source schema"
 src_psql <<'SQL'
+-- Incompressible filler. Size alone does NOT make a value TOAST out of line:
+-- Postgres compresses first, and a repetitive 2400-char string compresses to
+-- ~41 bytes and stays in the main tuple, in which case pgoutput resends it in
+-- full on every UPDATE and the unchanged-TOAST path is never taken. Hex digest
+-- soup does not compress, so the value really does go external.
+CREATE FUNCTION public.big_text(seed bigint) RETURNS text LANGUAGE sql IMMUTABLE AS
+$$ SELECT string_agg(md5(seed::text || g::text), '') FROM generate_series(1, 200) g $$;
+
 CREATE TABLE public.users (
   id          bigint PRIMARY KEY,
   email       text,
   score       int,
-  -- big enough to be TOASTed, so UPDATEs that leave it alone exercise the
+  -- stored out of line, so UPDATEs that leave it alone exercise the
   -- unchanged-TOAST path rather than resending it
   bio         text,
   updated_at  timestamptz
@@ -110,7 +122,7 @@ compare() {
 say "1) initial workload: inserts, updates, deletes, NULLs, multi-row transactions"
 src_psql <<'SQL'
 INSERT INTO public.users
-SELECT g, 'user'||g||'@x.io', g % 100, repeat('bio-', 600) || g, now()
+SELECT g, 'user'||g||'@x.io', g % 100, public.big_text(g), now()
 FROM generate_series(1, 500) g;
 
 INSERT INTO public.orders
@@ -127,6 +139,21 @@ replicate --verbose
 compare "initial workload"
 
 say "2) unchanged-TOAST: update non-TOAST columns only, bio must survive intact"
+# First prove the fixture actually produces the state under test. A value that
+# compresses inline is resent in full on every UPDATE, so this phase would pass
+# without the unchanged-TOAST path ever running. Postgres' own test_decoding is
+# the authority on what the walsender emits — not our expectation of it.
+src_psql -c "SELECT pg_create_logical_replication_slot('toast_probe','test_decoding');" >/dev/null
+src_psql -c "UPDATE public.users SET score = score WHERE id = 1;" >/dev/null
+probe=$(src_psql -tAc "SELECT string_agg(data, ' ') FROM pg_logical_slot_get_changes('toast_probe',NULL,NULL)")
+src_psql -c "SELECT pg_drop_replication_slot('toast_probe');" >/dev/null
+case "${probe}" in
+  *unchanged-toast-datum*) echo "   fixture confirmed: walsender reports unchanged-toast-datum" ;;
+  *) echo "bio is not stored out of line: the walsender resends it in full, so this"
+     echo "phase would not exercise the unchanged-TOAST path at all. Fix the fixture."
+     exit 1 ;;
+esac
+
 src_psql <<'SQL'
 UPDATE public.users SET score = score + 1, updated_at = now() WHERE id <= 100;
 SQL
@@ -140,10 +167,35 @@ if [ "${toast_nulls}" != "0" ]; then
 fi
 echo "   all TOAST values preserved"
 
-say "3) crash recovery: ${RESTARTS} SIGKILLs mid-stream, then catch up"
+say "3) unchanged-TOAST behind a dedup window: rewrite bio, then touch another column"
+# Both UPDATEs land in one apply group, so the per-PK dedup collapses them. The
+# survivor carries bio as unchanged-TOAST, and the value the first UPDATE wrote
+# exists only in the row that was dropped — so a dedup that discards rows
+# without merging cell state resolves bio to its pre-batch value and silently
+# loses the rewrite. The mask is doing what it is told; the wrong row is being
+# handed to it.
+src_psql <<'SQL'
+UPDATE public.users SET bio = public.big_text(id * 7) WHERE id <= 100;
+UPDATE public.users SET score = score + 7, updated_at = now() WHERE id <= 100;
+SQL
+out=$(replicate)
+echo "   ${out}"
+rows_in=$(printf '%s' "${out}" | sed -n 's/.*rows_in=\([0-9]*\).*/\1/p')
+rows_applied=$(printf '%s' "${out}" | sed -n 's/.*rows_applied=\([0-9]*\).*/\1/p')
+# A test that cannot fail is worse than no test: if the two UPDATEs did not
+# share an apply group then nothing was deduped and this phase proves nothing.
+if [ -z "${rows_in}" ] || [ -z "${rows_applied}" ] || [ "${rows_applied}" -ge "${rows_in}" ]; then
+  echo "dedup collapsed nothing (rows_in=${rows_in:-?} rows_applied=${rows_applied:-?}):"
+  echo "the two UPDATEs did not share an apply group, so this phase is vacuous"
+  exit 1
+fi
+echo "   dedup collapsed ${rows_in} rows into ${rows_applied}"
+compare "toast rewrite behind a dedup window"
+
+say "4) crash recovery: ${RESTARTS} SIGKILLs mid-stream, then catch up"
 src_psql <<'SQL'
 INSERT INTO public.users
-SELECT g, 'late'||g||'@x.io', g, repeat('bio-', 600) || g, now()
+SELECT g, 'late'||g||'@x.io', g, public.big_text(g), now()
 FROM generate_series(1001, 3000) g;
 UPDATE public.users SET score = score * 2 WHERE id BETWEEN 1001 AND 2000;
 DELETE FROM public.users WHERE id BETWEEN 2500 AND 2700;
@@ -162,12 +214,12 @@ done
 replicate
 compare "5 hard kills"
 
-say "4) replay safety: run again with nothing new — must be a no-op"
+say "5) replay safety: run again with nothing new — must be a no-op"
 out=$(replicate)
 echo "   ${out}"
 compare "redundant run"
 
-say "5) post-crash workload continues cleanly"
+say "6) post-crash workload continues cleanly"
 src_psql <<'SQL'
 BEGIN;
 INSERT INTO public.orders SELECT g, 1, g::numeric(12,2), 'after crash' FROM generate_series(5000, 5200) g;
@@ -176,5 +228,26 @@ COMMIT;
 SQL
 replicate
 compare "post-crash workload"
+
+say "7) the progress row's two position representations agree"
+# The typed pg_lsn column is what this sink reads; the kind-tagged text column is
+# what a source whose position is not a pg_lsn will use. They are written
+# together, so a divergence means one of the write paths was missed.
+agree=$(dst_psql -tAc "SELECT count(*) FROM lightbytes.apply_progress
+                        WHERE last_applied_position IS DISTINCT FROM last_applied_commit_lsn::text
+                           OR position_kind <> 1")
+if [ "${agree}" != "0" ]; then
+  echo "progress row disagrees with itself on ${agree} row(s):"
+  dst_psql -c "SELECT pipeline_id, last_applied_commit_lsn, position_kind, last_applied_position
+                 FROM lightbytes.apply_progress"
+  exit 1
+fi
+rows=$(dst_psql -tAc "SELECT count(*) FROM lightbytes.apply_progress")
+# Guard against passing because there is nothing to compare.
+if [ "${rows}" = "0" ]; then
+  echo "no progress rows at all — this phase would pass vacuously"
+  exit 1
+fi
+echo "   ${rows} progress row(s), both representations agree"
 
 say "CDC rig passed for postgres:${PG_VERSION} (${RESTARTS} hard restarts, zero loss, zero dupes)"

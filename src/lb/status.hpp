@@ -8,6 +8,7 @@
 #include "lb/config.hpp"
 #include "lb/error.hpp"
 #include "lb/lsn.hpp"
+#include "lb/schema.hpp"
 
 namespace lb {
 
@@ -15,6 +16,19 @@ namespace lb {
 // the destination's watermark. Both ends are queried because disagreement
 // between them is itself the interesting signal.
 struct PipelineStatus {
+  // Which capture mechanism produced this. `diagnose()` branches on it, because the
+  // failure modes genuinely differ: a Postgres slot pins WAL until we acknowledge, so
+  // the risk is filling the source's disk; a MySQL binlog expires on the server's own
+  // schedule whatever we do, so the risk is falling behind its retention.
+  SourceKind source = SourceKind::postgres;
+  // Source-neutral rendering, so `status` does not have to know what a slot is. Set by
+  // every source; the typed Postgres fields below are set only by the Postgres one.
+  std::string capture_label = "slot";    // what to call it: "slot", "binlog"
+  std::string capture_state;            // "present, idle", "streaming", "PURGED"
+  std::string source_end_text;          // end of the source's log
+  std::string capture_floor_text;       // oldest position still available
+  std::string sink_watermark_text;      // what the destination has durably applied
+
   bool slot_exists = false;
   bool slot_active = false;
   std::string wal_status;           // reserved | extended | unreserved | lost

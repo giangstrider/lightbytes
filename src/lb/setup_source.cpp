@@ -34,7 +34,7 @@ std::expected<SetupResult, Error> setup_source(const Config& cfg, bool dry_run) 
   SetupResult result;
   result.dry_run = dry_run;
 
-  auto conn = pg::Conn::connect(cfg.source.dsn, ErrorClass::source_connectivity);
+  auto conn = pg::Conn::connect(cfg.pg_source().dsn, ErrorClass::source_connectivity);
   if (!conn) return std::unexpected(conn.error());
   const int version = conn->server_version_num();
 
@@ -102,7 +102,7 @@ std::expected<SetupResult, Error> setup_source(const Config& cfg, bool dry_run) 
   };
 
   auto existing = conn->query("SELECT pubname FROM pg_publication WHERE pubname = $1",
-                              {cfg.source.publication});
+                              {cfg.pg_source().publication});
   if (!existing) return std::unexpected(existing.error());
 
   const auto run = [&](std::string sql, std::string reason) -> std::expected<void, Error> {
@@ -123,7 +123,7 @@ std::expected<SetupResult, Error> setup_source(const Config& cfg, bool dry_run) 
       if (!tables_clause.empty()) tables_clause += ", ";
       tables_clause += quote_qualified(t) + *clause;
     }
-    if (auto r = run("CREATE PUBLICATION " + quote_ident(cfg.source.publication) +
+    if (auto r = run("CREATE PUBLICATION " + quote_ident(cfg.pg_source().publication) +
                          " FOR TABLE " + tables_clause,
                      "publication does not exist");
         !r) {
@@ -136,7 +136,7 @@ std::expected<SetupResult, Error> setup_source(const Config& cfg, bool dry_run) 
   // but no longer selected.
   auto published = conn->query(
       "SELECT schemaname || '.' || tablename FROM pg_publication_tables WHERE pubname = $1",
-      {cfg.source.publication});
+      {cfg.pg_source().publication});
   if (!published) return std::unexpected(published.error());
   std::set<std::string> published_set;
   for (int i = 0; i < published->rows(); ++i) published_set.insert(std::string(published->get(i, 0)));
@@ -148,7 +148,7 @@ std::expected<SetupResult, Error> setup_source(const Config& cfg, bool dry_run) 
     }
     auto clause = column_clause(t);
     if (!clause) return std::unexpected(clause.error());
-    if (auto r = run("ALTER PUBLICATION " + quote_ident(cfg.source.publication) +
+    if (auto r = run("ALTER PUBLICATION " + quote_ident(cfg.pg_source().publication) +
                          " ADD TABLE " + quote_qualified(t) + *clause,
                      "selected by [tables] but not published");
         !r) {
@@ -156,7 +156,7 @@ std::expected<SetupResult, Error> setup_source(const Config& cfg, bool dry_run) 
     }
   }
   for (const auto& t : published_set) {
-    if (auto r = run("ALTER PUBLICATION " + quote_ident(cfg.source.publication) +
+    if (auto r = run("ALTER PUBLICATION " + quote_ident(cfg.pg_source().publication) +
                          " DROP TABLE " + quote_qualified(t),
                      "published but excluded by [tables]");
         !r) {

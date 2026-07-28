@@ -23,6 +23,13 @@ enum class ErrorClass : int {
   data_quality = 18,         // value cannot map losslessly and policy forbids fallback
   resource = 19,             // memory budget / spill cap / disk exhausted
   internal = 20,             // invariant violation — always a LightBytes bug
+
+  // Reconciliation (DESIGN §17.9). These two are deliberately distinct: "found
+  // differences" and "could not tell you" are different alerts, and a monitoring
+  // script that cannot separate them will treat the second as the first exactly
+  // once.
+  recon_mismatch = 21,       // the comparison ran and the two sides differ
+  recon_incomparable = 22,   // it could not run: keys disagree, or a column is not comparable
 };
 
 constexpr std::string_view to_string(ErrorClass c) {
@@ -39,6 +46,8 @@ constexpr std::string_view to_string(ErrorClass c) {
     case ErrorClass::data_quality: return "data_quality";
     case ErrorClass::resource: return "resource";
     case ErrorClass::internal: return "internal";
+    case ErrorClass::recon_mismatch: return "recon_mismatch";
+    case ErrorClass::recon_incomparable: return "recon_incomparable";
   }
   return "unknown";
 }

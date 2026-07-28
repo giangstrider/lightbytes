@@ -279,8 +279,15 @@ std::string render_compare(const CompareStats& stats, const SchemaDiff& diff,
   } else {
     line("keys in both", stats.matched_identical);
   }
-  if (stats.duplicate_left > 0) line("duplicate keys left", stats.duplicate_left);
-  if (stats.duplicate_right > 0) line("duplicate keys right", stats.duplicate_right);
+  if (!stats.duplicates_expected) {
+    if (stats.duplicate_left > 0) line("duplicate keys left", stats.duplicate_left);
+    if (stats.duplicate_right > 0) line("duplicate keys right", stats.duplicate_right);
+  } else if (stats.duplicate_left > 0 || stats.duplicate_right > 0) {
+    // Worth stating, because it is what a multiset comparison is for — but as an
+    // observation, not a finding.
+    line("repeated rows left", stats.duplicate_left);
+    line("repeated rows right", stats.duplicate_right);
+  }
 
   const auto sample_block = [&](const char* title, const std::vector<KeyTuple>& keys,
                                 std::uint64_t total) {

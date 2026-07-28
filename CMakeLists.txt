@@ -112,6 +112,7 @@ add_library(lb_core
   src/lb/recon/report.cpp
   src/lb/recon/run.cpp
   src/lb/recon/scan.cpp
+  src/lb/recon/spill.cpp
   src/lb/recon/schema_diff.cpp
   src/lb/relation.cpp
   src/lb/source/pg_types.cpp
@@ -206,6 +207,7 @@ if(LB_BUILD_TESTS)
     tests/test_recon_csv.cpp
     tests/test_recon_metrics.cpp
     tests/test_recon_scan.cpp
+    tests/test_recon_spill.cpp
     tests/test_recon_schema.cpp
   )
   target_link_libraries(lightbytes_tests PRIVATE lb_core)

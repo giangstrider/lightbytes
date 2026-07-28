@@ -322,4 +322,67 @@ run "${LIGHTBYTES_BIN}" recon keys --left "${PGT}" --right "${CSVT}"
 expect_code 0 "keys against a CSV"
 expect_out "the two sides hold the same keys" "keys against a CSV"
 
+# --- 17. keyless, and the spill path ------------------------------------------
+
+say "17. a keyless comparison treats the two sides as multisets"
+src_psql >/dev/null <<'SQL'
+CREATE TABLE nokey  (a text, b int);
+CREATE TABLE nokey2 (a text, b int);
+-- Deliberately lumpy: 500 rows over 350 distinct (a,b) pairs, so most digests
+-- repeat. Duplicates are the data in a multiset comparison, not noise.
+INSERT INTO nokey  SELECT 'v'||(g%50), g%7 FROM generate_series(1,500) g;
+INSERT INTO nokey2 SELECT 'v'||(g%50), g%7 FROM generate_series(1,500) g;
+SQL
+NK="postgres://lb:lb@127.0.0.1:${SRC_PORT}/app#public.nokey"
+NK2="postgres://lb:lb@127.0.0.1:${SRC_PORT}/app#public.nokey2"
+
+run "${LIGHTBYTES_BIN}" recon rows --left "${NK}" --right "${NK2}"
+expect_code 22 "keyless is not the default"
+expect_out "neither side declares a key" "keyless is opt-in"
+
+# Every page size must give the same answer. A strict `>` boundary silently drops
+# every row sharing the last page's key, which is invisible for a primary key and
+# guaranteed here — so the small pages are the interesting runs.
+for pagesize in 7 60 10000; do
+  run "${LIGHTBYTES_BIN}" recon rows --left "${NK}" --right "${NK2}" --keyless --page "${pagesize}"
+  expect_code 0 "keyless, page ${pagesize}"
+  expect_out "rows left             500" "keyless page ${pagesize} saw every left row"
+  expect_out "rows right            500" "keyless page ${pagesize} saw every right row"
+  expect_out "repeated rows left    150" "repeats are reported as data, not as a fault"
+  expect_out "the two sides hold the same rows" "keyless, page ${pagesize}"
+done
+
+say "18. a duplicate run longer than the page still makes progress"
+src_psql >/dev/null <<'SQL'
+CREATE TABLE lumpy  (a text);
+CREATE TABLE lumpy2 (a text);
+INSERT INTO lumpy  SELECT 'same' FROM generate_series(1,300);
+INSERT INTO lumpy2 SELECT 'same' FROM generate_series(1,300);
+SQL
+run "${LIGHTBYTES_BIN}" recon rows --keyless --page 10 \
+  --left "postgres://lb:lb@127.0.0.1:${SRC_PORT}/app#public.lumpy" \
+  --right "postgres://lb:lb@127.0.0.1:${SRC_PORT}/app#public.lumpy2"
+expect_code 0 "300 identical rows at page 10"
+expect_out "rows left             300" "the boundary run did not stall or truncate"
+
+say "19. one changed row is exactly two multiset differences"
+src_psql -c "UPDATE nokey2 SET b = 99 WHERE ctid = (SELECT ctid FROM nokey2 LIMIT 1)" >/dev/null
+run "${LIGHTBYTES_BIN}" recon rows --left "${NK}" --right "${NK2}" --keyless --page 60
+expect_code 21 "keyless, one row changed"
+expect_out "only in left          1" "the old row is gone from the right"
+expect_out "only in right         1" "the new row is only on the right"
+expect_out "2 difference(s)" "keyless, one row changed"
+
+say "20. the sort spills, and spilling does not change the answer"
+docker exec -i "${SRC}" psql -U lb -d app -v ON_ERROR_STOP=1 \
+  -c "\copy (SELECT * FROM nokey) TO '/tmp/nokey.csv' CSV HEADER" >/dev/null
+docker cp "${SRC}:/tmp/nokey.csv" "${WORKDIR}/nokey.csv" >/dev/null
+# 512 bytes forces many runs over 500 rows, so the k-way merge is what produces
+# the answer rather than a single in-memory sort.
+run "${LIGHTBYTES_BIN}" recon rows --keyless --spill-budget 512 \
+  --left "${NK}" --right "csv://${WORKDIR}/nokey.csv"
+expect_code 0 "spilled CSV against the table it came from"
+expect_out "rows right            500" "the spilled run kept every row"
+expect_out "the two sides hold the same rows" "spilling did not change the answer"
+
 say "recon data rig passed (postgres:${PG_VERSION})"

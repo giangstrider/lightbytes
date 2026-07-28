@@ -66,8 +66,10 @@ void sample(std::vector<KeyTuple>& into, const KeyTuple& key, std::size_t max) {
 std::expected<CompareStats, Error> merge_compare(IDigestCursor& left_cursor,
                                                  IDigestCursor& right_cursor,
                                                  const std::vector<ColumnInfo>& key_columns,
-                                                 std::size_t max_samples) {
+                                                 std::size_t max_samples,
+                                                 bool duplicates_expected) {
   CompareStats st;
+  st.duplicates_expected = duplicates_expected;
   Side left(left_cursor, key_columns, "left");
   Side right(right_cursor, key_columns, "right");
 

@@ -25,18 +25,23 @@ struct CompareStats {
   std::uint64_t only_right = 0;
   std::uint64_t matched_identical = 0;
   std::uint64_t matched_differing = 0;
-  // A key seen twice in one stream. Not a comparison result but a finding about
-  // that side on its own: a keyed table should not have one.
+  // A key seen twice in one stream. For a keyed comparison that is a finding
+  // about that side on its own — a table with a primary key should not have one.
+  // For a keyless comparison it is the data: the "key" is the row digest, so two
+  // identical rows repeat it by definition. `duplicates_expected` says which
+  // question was asked, because counting them as anomalies made every multiset
+  // comparison report differences.
   std::uint64_t duplicate_left = 0;
   std::uint64_t duplicate_right = 0;
+  bool duplicates_expected = false;
 
   std::vector<KeyTuple> sample_only_left;
   std::vector<KeyTuple> sample_only_right;
   std::vector<KeyTuple> sample_differing;
 
   bool identical() const {
-    return only_left == 0 && only_right == 0 && matched_differing == 0 && duplicate_left == 0 &&
-           duplicate_right == 0;
+    if (only_left != 0 || only_right != 0 || matched_differing != 0) return false;
+    return duplicates_expected || (duplicate_left == 0 && duplicate_right == 0);
   }
   std::uint64_t differences() const {
     return only_left + only_right + matched_differing;
@@ -54,6 +59,7 @@ struct CompareStats {
 // it into a loud, specific error instead.
 std::expected<CompareStats, Error> merge_compare(IDigestCursor& left, IDigestCursor& right,
                                                  const std::vector<ColumnInfo>& key_columns,
-                                                 std::size_t max_samples);
+                                                 std::size_t max_samples,
+                                                 bool duplicates_expected = false);
 
 }  // namespace lb::recon

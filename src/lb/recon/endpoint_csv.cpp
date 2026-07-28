@@ -6,6 +6,7 @@
 #include "lb/recon/csv.hpp"
 #include "lb/recon/endpoints_impl.hpp"
 #include "lb/recon/scan.hpp"
+#include "lb/recon/spill.hpp"
 
 namespace lb::recon {
 namespace {
@@ -65,9 +66,40 @@ class CsvEndpoint final : public IEndpoint {
   }
 
   std::expected<std::unique_ptr<IDigestCursor>, Error> scan(const ScanPlan& plan) override {
-    auto rows = load(plan);
-    if (!rows) return std::unexpected(rows.error());
-    return std::make_unique<VectorCursor>(std::move(*rows));
+    // Sorted here because a file cannot be asked to do it, and spilled because
+    // "read it all into memory" stops working exactly where this tool claims to
+    // be useful.
+    auto spiller = SortedSpiller::create(
+        plan.key_columns, plan.spill_budget == 0 ? kDefaultSpillBudget : plan.spill_budget,
+        plan.spill_dir);
+    if (!spiller) return std::unexpected(spiller.error());
+
+    std::expected<void, Error> failed;
+    auto each = [&](const std::vector<std::optional<std::string>>& key,
+                    const std::vector<std::optional<std::string>>& values) {
+      if (!failed) return;
+      DigestRow r;
+      std::vector<std::optional<std::string>> all;
+      if (plan.keyless) {
+        all = values;
+      } else {
+        for (const auto& k : key) r.key.push_back(k.value_or(""));
+        all = key;
+        all.insert(all.end(), values.begin(), values.end());
+      }
+      if (plan.need_row_digest || plan.keyless) {
+        // The digest covers the key columns too, exactly as the pushdown side
+        // does — any difference in what is hashed is a difference in the digest.
+        r.row_digest = md5_hex_local(concat_canonical_local(all));
+      }
+      // Keyless: the digest is the key, which is what makes the merge join a
+      // multiset comparison without any special case in the join itself.
+      if (plan.keyless) r.key.push_back(r.row_digest);
+      failed = (*spiller)->add(std::move(r));
+    };
+    if (auto r = walk(plan, each); !r) return std::unexpected(r.error());
+    if (!failed) return std::unexpected(failed.error());
+    return (*spiller)->finish();
   }
 
   std::expected<std::vector<std::vector<std::optional<std::string>>>, Error> fetch(
@@ -94,19 +126,6 @@ class CsvEndpoint final : public IEndpoint {
   }
 
  private:
-  class VectorCursor final : public IDigestCursor {
-   public:
-    explicit VectorCursor(std::vector<DigestRow> rows) : rows_(std::move(rows)) {}
-    std::expected<std::optional<DigestRow>, Error> next() override {
-      if (at_ >= rows_.size()) return std::nullopt;
-      return rows_[at_++];
-    }
-
-   private:
-    std::vector<DigestRow> rows_;
-    std::size_t at_ = 0;
-  };
-
   std::string basename() const {
     const auto slash = path_.find_last_of('/');
     return slash == std::string::npos ? path_ : path_.substr(slash + 1);
@@ -132,10 +151,14 @@ class CsvEndpoint final : public IEndpoint {
     };
 
     std::vector<std::size_t> key_at, value_at;
-    for (const auto& c : plan.key_columns) {
-      auto i = locate(c);
-      if (!i) return std::unexpected(i.error());
-      key_at.push_back(*i);
+    // A keyless plan's key column is synthetic — it stands for the digest and
+    // names no field in the file — so there is nothing to locate.
+    if (!plan.keyless) {
+      for (const auto& c : plan.key_columns) {
+        auto i = locate(c);
+        if (!i) return std::unexpected(i.error());
+        key_at.push_back(*i);
+      }
     }
     for (const auto& c : plan.value_columns) {
       auto i = locate(c);
@@ -163,36 +186,6 @@ class CsvEndpoint final : public IEndpoint {
       fn(key, values);
     }
     return {};
-  }
-
-  std::expected<std::vector<DigestRow>, Error> load(const ScanPlan& plan) {
-    std::vector<DigestRow> rows;
-    auto each = [&](const std::vector<std::optional<std::string>>& key,
-                    const std::vector<std::optional<std::string>>& values) {
-      DigestRow r;
-      for (const auto& k : key) r.key.push_back(k.value_or(""));
-      if (plan.need_row_digest) {
-        // The digest covers the key columns too, exactly as the pushdown side
-        // does — the two renderings have to agree byte for byte, and any
-        // difference in what is hashed is a difference in the digest.
-        std::vector<std::optional<std::string>> all = key;
-        all.insert(all.end(), values.begin(), values.end());
-        r.row_digest = md5_hex_local(concat_canonical_local(all));
-      }
-      rows.push_back(std::move(r));
-    };
-    if (auto r = walk(plan, each); !r) return std::unexpected(r.error());
-
-    // Sorted here because a file cannot be asked to do it. Held in memory: a
-    // (key, digest) pair is tens of bytes, so millions of rows are comfortable
-    // and a billion are not. External spill is the honest next step and is NOT
-    // implemented — DESIGN §17.8 says so rather than leaving it to be discovered
-    // by an operator with a large file.
-    std::stable_sort(rows.begin(), rows.end(),
-                     [&](const DigestRow& a, const DigestRow& b) {
-                       return compare_keys(plan.key_columns, a.key, b.key) < 0;
-                     });
-    return rows;
   }
 
   std::string path_;

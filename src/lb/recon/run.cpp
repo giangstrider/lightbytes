@@ -193,9 +193,36 @@ std::expected<Prepared, Error> prepare(const Config& cfg, const Options& opts, M
   p.right_plan.page = opts.page;
   p.left_plan.need_row_digest = mode == Mode::rows;
   p.right_plan.need_row_digest = mode == Mode::rows;
+  p.left_plan.keyless = opts.keyless;
+  p.right_plan.keyless = opts.keyless;
+  p.left_plan.spill_dir = opts.spill_dir;
+  p.right_plan.spill_dir = opts.spill_dir;
+  p.left_plan.spill_budget = opts.spill_budget;
+  p.right_plan.spill_budget = opts.spill_budget;
   const std::string where = !opts.where.empty() ? opts.where : (tc != nullptr ? tc->where : "");
   p.left_plan.where = where;
   p.right_plan.where = where;
+
+  if (opts.keyless) {
+    // Every comparable column becomes payload, and the digest becomes the key.
+    // Nothing else in the pipeline needs to know: the merge join sees one string
+    // key and behaves exactly as it always does.
+    p.left_plan.key_columns = {keyless_key_column()};
+    p.right_plan.key_columns = {keyless_key_column()};
+    p.left_plan.need_row_digest = true;
+    p.right_plan.need_row_digest = true;
+    for (const auto& c : p.diff.columns) {
+      if (!c.compared || !c.left || !c.right) continue;
+      p.left_plan.value_columns.push_back(*c.left);
+      p.right_plan.value_columns.push_back(*c.right);
+      p.compared_columns.push_back(c.name);
+    }
+    if (p.compared_columns.empty()) {
+      return std::unexpected(Error{ErrorClass::recon_incomparable,
+                                   "a keyless comparison needs at least one comparable column"});
+    }
+    return p;
+  }
 
   // Key columns, resolved on each side but in ONE order — the join's order. A
   // composite key taken in different orders on the two sides joins nothing.
@@ -282,7 +309,10 @@ int run_data_compare(const Config& cfg, const Options& opts, Mode mode) {
   }
   auto& p = *prepared;
 
-  if (p.diff.blocked() && !opts.force) {
+  // A keyless comparison joins on content, so "the two sides declare different
+  // keys" and "neither declares one" are not obstacles to it — they are the
+  // reason someone reached for it.
+  if (p.diff.blocked() && !opts.force && !opts.keyless) {
     std::fputs(render_diff(p.diff, p.left->describe(), p.right->describe()).c_str(), stdout);
     std::fprintf(stderr,
                  "\nrefusing to compare data: the schema comparison is blocked. Fix the "
@@ -324,7 +354,7 @@ int run_data_compare(const Config& cfg, const Options& opts, Mode mode) {
     return exit_code(rc.error().cls);
   }
 
-  auto stats = merge_compare(**lc, **rc, p.left_plan.key_columns, opts.max_diffs);
+  auto stats = merge_compare(**lc, **rc, p.left_plan.key_columns, opts.max_diffs, opts.keyless);
   if (!stats) {
     report_error(stats.error());
     return exit_code(stats.error().cls);
@@ -333,7 +363,13 @@ int run_data_compare(const Config& cfg, const Options& opts, Mode mode) {
   // Second pass: full canonical values for the keys that differ, so the report
   // names the column rather than only the row.
   std::vector<ExplainedRow> explained;
-  if (opts.explain && !stats->sample_differing.empty()) {
+  if (opts.explain && opts.keyless) {
+    // There is no key to look a row back up by. Saying so beats printing nothing
+    // and letting the flag look ineffective.
+    std::fprintf(stderr,
+                 "note: --explain has nothing to name in a keyless comparison; the rows "
+                 "that differ have no identity to re-read them by\n");
+  } else if (opts.explain && !stats->sample_differing.empty()) {
     auto lrows = p.left->fetch(p.left_plan, stats->sample_differing);
     auto rrows = p.right->fetch(p.right_plan, stats->sample_differing);
     if (lrows && rrows) {
@@ -367,10 +403,7 @@ int run_data_compare(const Config& cfg, const Options& opts, Mode mode) {
                                  rows_mode, p.compared_columns, explained, recheck);
   std::fputs(out.c_str(), stdout);
 
-  if (stats->differences() > 0 || stats->duplicate_left > 0 || stats->duplicate_right > 0) {
-    return exit_code(ErrorClass::recon_mismatch);
-  }
-  return 0;
+  return stats->identical() ? 0 : exit_code(ErrorClass::recon_mismatch);
 }
 
 int run_metrics(const Config& cfg, const Options& opts) {

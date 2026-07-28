@@ -179,10 +179,21 @@ struct ReconTableConfig {
   std::string where;
 };
 
+// A declared metric pair. Custom SQL is run verbatim on each side and compared
+// as a result set under the canonical rendering, so a one-row aggregate and a
+// thousand-row GROUP BY work identically.
+struct ReconMetricConfig {
+  std::string name;
+  std::string left;
+  std::string right;
+  std::string compare = "exact";  // exact | tolerance:<n> | pct:<n>
+};
+
 struct ReconConfig {
   std::optional<ReconEndpointConfig> left;
   std::optional<ReconEndpointConfig> right;
   std::vector<ReconTableConfig> tables;
+  std::vector<ReconMetricConfig> metrics;
   // Warehouses upper-case everything, so column names match case-insensitively
   // unless told otherwise.
   bool case_sensitive = false;

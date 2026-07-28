@@ -29,6 +29,7 @@ Each of these has been run and observed passing, not merely written.
 | SigV4 | Matches AWS's published `get-vanilla` canonical request, string-to-sign, and signature. |
 | pgoutput parser under fuzzing | `fuzz_pgoutput` with **lb_core itself instrumented** (ASan+UBSan+coverage, not just the harness — linking an uninstrumented library would only catch inputs that segfault outright) and a dictionary of message tags, cell kinds and boundary lengths. **14.85M executions over 10 minutes** (24.7k/s) reaching 1,043 new coverage units, with no crash, leak or timeout artifact, and 95 MB peak RSS. CI runs a 120s slice of the same thing on every PR and uploads any reproducer it finds. |
 | Single fully static binary | `-DLB_STATIC=ON` in Alpine 3.20 produces a **6.0 MB** binary that `ldd` reports as not dynamic at all, against a < 50 MB target. Verified beyond `--version`: the 92 unit tests run from it, and the check, CDC (3 hard kills), heartbeat and invalidation rigs all pass **against the static binary itself** — a fully static musl binary runs on glibc hosts, so the artifact that ships is the one tested. It also passes live preflights from a `busybox` image containing no libpq, OpenSSL or curl at all. |
+| Aggregate metrics | `run_recon_data_rig.sh` phases 10–12: the built-ins agree on a clean table and the sum diverges when one row is changed, while the row count — genuinely unaffected — stays `ok`, so the report is a diagnosis rather than a wall of red. Custom `[[recon.metric]]` pairs check that `tolerance:10` absorbs a difference of 5 and `tolerance:0.001` does not, which is the property that makes the knob worth having; and that an unordered `GROUP BY` compares equal, because two engines returning groups in different orders is not a difference in the data. |
 | Canonical rendering across three engines | `run_recon_canonical_rig.sh`: one hostile fixture — trailing zeros, an integral decimal, negative zero, empty string against NULL, four-byte UTF-8, embedded tab/newline/backslash/quote, a pre-1900 date, a 1970-boundary timestamp, sub-second precision that is and is not zero — loaded into Postgres, MySQL 8.0 and ClickHouse 24.3. Every engine's `md5(row_canon)` must equal every other's **and** equal a rendering computed independently in Python from the same values, using the tool's own SQL via `--print-sql`. Agreeing with ourselves would not be evidence; three engines agreeing wrongly in the same way is exactly what a bug in our SQL generation looks like. Also pins that NFC and NFD are different values (recon compares bytes and does not normalise) and that NULL is not the empty string. Verified non-vacuous: dropping the length prefix fails it at the first phase. |
 | Data comparison against a replicated table | `run_recon_data_rig.sh` on **PG13 and PG17**: replicate 2000 rows with the real pipeline, require `recon keys` and `recon rows` to find nothing at page sizes 250 and 10000 — seven page boundaries, where a keyset bug would show as phantom differences — then damage the destination three ways (3 values changed, 2 rows deleted, 1 invented, plus a NULL swapped for an empty string) and require exactly those keys in exactly those categories. `--explain` must print NULL and `''` differently. `--where` must narrow both sides identically, `--recheck` must not forgive a difference that is really there, and re-replicating must return it to clean. Verified non-vacuous by sabotage. |
 | JSON parser | Differential against Python's `json` on twelve documents — valid and invalid — so "accepted" and "rejected" both agree with an independent implementation rather than with itself. Verified non-vacuous: loosening the trailing-content rule produced an explicit `ours=1 python=0` disagreement. Plus a deterministic stress pass (4000 random inputs, every truncation of a valid document, ~1600 single-byte mutations) that runs under ASan, and a libFuzzer target with a dictionary in CI. |
@@ -146,30 +147,24 @@ fixes failed. See the bug table. Every job now runs on every PR.
 **v0.4 is complete** — heartbeat, `resync --table` and slot-invalidation
 recovery all shipped and rig-verified. What is next:
 
-1. **Reconciliation, phase R3** (DESIGN §17.6). R1 and R2 shipped: schema
-   comparison, `recon keys` and `recon rows`, with the canonical rendering
-   executed against three engines and cross-checked against Python. R3 is
-   `recon metrics` — built-in aggregates and declared custom query pairs,
-   compared as result sets under the same canonical rendering. Small next to
-   R2, because the hard part is already done and paid for.
-2. **Reconciliation, phase R4** (DESIGN §17.8): CSV and Parquet endpoints in
+1. **Reconciliation, phase R4** (DESIGN §17.8): CSV and Parquet endpoints in
    core, with an external merge sort behind them so a file endpoint can produce
    the ordered stream the join needs. The self-check rig — source against the S3
    sink's own Parquet — is the interesting one.
-3. **A Snowflake rig**, once an account exists. Highest-value single item —
+2. **A Snowflake rig**, once an account exists. Highest-value single item —
    it converts the largest block of unverified code into verified code.
-4. **Recovery hardening the rigs point at.** Two things the invalidation work
+3. **Recovery hardening the rigs point at.** Two things the invalidation work
    left standing: recovery rebuilds tables one at a time (fine for the sizes it
    is reached for, slow for a large database — the snapshot's worker pool is the
    model), and a resync has no per-partition resume, so an interrupted one starts
    its copy over. Both are bounded, known, and written down rather than fixed
    speculatively.
-5. **v0.2 leftovers**: `binary=true` + COPY BINARY, gated on a per-type
+4. **v0.2 leftovers**: `binary=true` + COPY BINARY, gated on a per-type
    differential round-trip suite (numeric, timestamps, arrays, bytea). Note
    the research finding that binary is *not* faster for narrow integer rows,
    so this wants the per-relation format heuristic (DESIGN §9) alongside it,
    not a blanket switch.
-6. **Benchmarks (v1.0)**: reproduce PeerDB's published setups so the per-core
+5. **Benchmarks (v1.0)**: reproduce PeerDB's published setups so the per-core
    and per-GB claims in DESIGN §1 are backed by numbers rather than budgets.
 
 The differential round-trip suite in item 4 and the canonicalisation fixture in

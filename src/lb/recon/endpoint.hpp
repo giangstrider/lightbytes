@@ -162,6 +162,13 @@ class IEndpoint {
   // "amount: left=10.50 right=10.5".
   virtual std::expected<std::vector<std::vector<std::optional<std::string>>>, Error> fetch(
       const ScanPlan& plan, const std::vector<std::vector<std::string>>& keys) = 0;
+
+  // Runs a statement and returns its rows. The escape hatch metrics need, and
+  // the only place recon executes text it did not generate — so callers must
+  // check `Capabilities::arbitrary_sql` first, and a file endpoint answers no
+  // rather than half-implementing SQL.
+  virtual std::expected<std::vector<std::vector<std::optional<std::string>>>, Error> query_rows(
+      const std::string& sql) = 0;
 };
 
 std::expected<std::unique_ptr<IEndpoint>, Error> make_endpoint(const EndpointSpec& spec);

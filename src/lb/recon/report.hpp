@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "lb/recon/compare.hpp"
+#include "lb/recon/metrics.hpp"
 #include "lb/recon/endpoint.hpp"
 #include "lb/recon/scan.hpp"
 #include "lb/recon/schema_diff.hpp"
@@ -41,6 +42,11 @@ std::string render_compare(const CompareStats& stats, const SchemaDiff& diff,
                            const std::string& left_label, const std::string& right_label,
                            bool rows_mode, const std::vector<std::string>& compared_columns,
                            const std::vector<ExplainedRow>& explained, RecheckResult recheck);
+
+std::string render_metrics(const std::vector<MetricResult>& results, const SchemaDiff& diff,
+                           const std::string& left_label, const std::string& right_label);
+std::string render_metrics_json(const std::vector<MetricResult>& results, const SchemaDiff& diff,
+                                const std::string& left_label, const std::string& right_label);
 
 std::string render_compare_json(const CompareStats& stats, const SchemaDiff& diff,
                                 const std::string& left_label, const std::string& right_label,

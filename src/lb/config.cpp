@@ -226,6 +226,18 @@ std::expected<Config, Error> Config::load(const std::string& path) {
     if (const auto* r = rc->get_as<toml::table>("right")) cfg.recon.right = endpoint(*r);
     if (const auto v = (*rc)["case_sensitive"].value<bool>()) cfg.recon.case_sensitive = *v;
     if (const auto v = (*rc)["json_as_text"].value<bool>()) cfg.recon.json_as_text = *v;
+    if (const auto* arr = rc->get_as<toml::array>("metric")) {
+      for (const auto& node : *arr) {
+        const auto* t = node.as_table();
+        if (t == nullptr) continue;
+        ReconMetricConfig m;
+        m.name = get_string(*t, "name");
+        m.left = get_string(*t, "left");
+        m.right = get_string(*t, "right");
+        if (auto v = get_string(*t, "compare"); !v.empty()) m.compare = v;
+        cfg.recon.metrics.push_back(std::move(m));
+      }
+    }
     // `[[recon.table]]` — an array of tables, one per relation pair.
     if (const auto* arr = rc->get_as<toml::array>("table")) {
       for (const auto& node : *arr) {

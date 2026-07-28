@@ -43,6 +43,7 @@ std::optional<EndpointKind> endpoint_kind_from_string(std::string_view text) {
   if (text == "s3") return EndpointKind::s3;
   if (text == "csv" || text == "tsv") return EndpointKind::csv;
   if (text == "parquet") return EndpointKind::parquet;
+  if (text == "json" || text == "ndjson" || text == "xlsx") return EndpointKind::duckdb;
   if (text == "duckdb") return EndpointKind::duckdb;
   return std::nullopt;
 }
@@ -200,9 +201,11 @@ std::expected<std::unique_ptr<IEndpoint>, Error> make_endpoint(const EndpointSpe
     case EndpointKind::postgres: return make_postgres_endpoint(spec);
     case EndpointKind::mysql: return make_mysql_endpoint(spec);
     case EndpointKind::clickhouse: return make_clickhouse_endpoint(spec);
+    // CSV has a built-in reader that works in a static binary; everything else
+    // is DuckDB's, which needs a shared library.
     case EndpointKind::csv: return make_csv_endpoint(spec);
-    case EndpointKind::parquet: return std::unexpected(unsupported(spec.kind, "R4"));
-    case EndpointKind::duckdb:
+    case EndpointKind::parquet:
+    case EndpointKind::duckdb: return make_duckdb_endpoint(spec);
     case EndpointKind::s3:
     case EndpointKind::snowflake:
     case EndpointKind::bigquery:

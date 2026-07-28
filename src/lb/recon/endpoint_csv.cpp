@@ -5,6 +5,7 @@
 #include "lb/recon/canonical_local.hpp"
 #include "lb/recon/csv.hpp"
 #include "lb/recon/endpoints_impl.hpp"
+#include "lb/recon/local_scan.hpp"
 #include "lb/recon/scan.hpp"
 #include "lb/recon/spill.hpp"
 
@@ -66,56 +67,18 @@ class CsvEndpoint final : public IEndpoint {
   }
 
   std::expected<std::unique_ptr<IDigestCursor>, Error> scan(const ScanPlan& plan) override {
-    // Sorted here because a file cannot be asked to do it, and spilled because
-    // "read it all into memory" stops working exactly where this tool claims to
-    // be useful.
-    auto spiller = SortedSpiller::create(
-        plan.key_columns, plan.spill_budget == 0 ? kDefaultSpillBudget : plan.spill_budget,
-        plan.spill_dir);
-    if (!spiller) return std::unexpected(spiller.error());
-
-    std::expected<void, Error> failed;
-    auto each = [&](const std::vector<std::optional<std::string>>& key,
-                    const std::vector<std::optional<std::string>>& values) {
-      if (!failed) return;
-      DigestRow r;
-      std::vector<std::optional<std::string>> all;
-      if (plan.keyless) {
-        all = values;
-      } else {
-        for (const auto& k : key) r.key.push_back(k.value_or(""));
-        all = key;
-        all.insert(all.end(), values.begin(), values.end());
-      }
-      if (plan.need_row_digest || plan.keyless) {
-        // The digest covers the key columns too, exactly as the pushdown side
-        // does — any difference in what is hashed is a difference in the digest.
-        r.row_digest = md5_hex_local(concat_canonical_local(all));
-      }
-      // Keyless: the digest is the key, which is what makes the merge join a
-      // multiset comparison without any special case in the join itself.
-      if (plan.keyless) r.key.push_back(r.row_digest);
-      failed = (*spiller)->add(std::move(r));
-    };
-    if (auto r = walk(plan, each); !r) return std::unexpected(r.error());
-    if (!failed) return std::unexpected(failed.error());
-    return (*spiller)->finish();
+    auto reader = CsvReader::open(path_, dialect_);
+    if (!reader) return std::unexpected(reader.error());
+    const std::vector<std::string> names = reader->columns();
+    return local_sorted_scan(plan, names, source(*reader));
   }
 
   std::expected<std::vector<std::vector<std::optional<std::string>>>, Error> fetch(
       const ScanPlan& plan, const std::vector<std::vector<std::string>>& keys) override {
-    std::vector<std::vector<std::optional<std::string>>> out;
-    auto each = [&](const std::vector<std::optional<std::string>>& key,
-                    const std::vector<std::optional<std::string>>& values) {
-      std::vector<std::string> flat;
-      for (const auto& k : key) flat.push_back(k.value_or(""));
-      if (std::find(keys.begin(), keys.end(), flat) == keys.end()) return;
-      std::vector<std::optional<std::string>> row = key;
-      row.insert(row.end(), values.begin(), values.end());
-      out.push_back(std::move(row));
-    };
-    if (auto r = walk(plan, each); !r) return std::unexpected(r.error());
-    return out;
+    auto reader = CsvReader::open(path_, dialect_);
+    if (!reader) return std::unexpected(reader.error());
+    const std::vector<std::string> names = reader->columns();
+    return local_fetch(plan, names, source(*reader), keys);
   }
 
   std::expected<std::vector<std::vector<std::optional<std::string>>>, Error> query_rows(
@@ -131,61 +94,14 @@ class CsvEndpoint final : public IEndpoint {
     return slash == std::string::npos ? path_ : path_.substr(slash + 1);
   }
 
-  // One pass over the file, handing each row's canonical key and values to `fn`.
-  template <typename Fn>
-  std::expected<void, Error> walk(const ScanPlan& plan, Fn&& fn) {
-    auto reader = CsvReader::open(path_, dialect_);
-    if (!reader) return std::unexpected(reader.error());
-
-    // Column name -> position, so the plan's columns can be located whatever
-    // order the file lists them in.
-    std::map<std::string, std::size_t> at;
-    for (std::size_t i = 0; i < reader->columns().size(); ++i) at[reader->columns()[i]] = i;
-    const auto locate = [&](const ColumnInfo& c) -> std::expected<std::size_t, Error> {
-      const auto it = at.find(c.name);
-      if (it == at.end()) {
-        return std::unexpected(Error{ErrorClass::config,
-                                     "'" + path_ + "' has no column named '" + c.name + "'"});
-      }
-      return it->second;
-    };
-
-    std::vector<std::size_t> key_at, value_at;
-    // A keyless plan's key column is synthetic — it stands for the digest and
-    // names no field in the file — so there is nothing to locate.
-    if (!plan.keyless) {
-      for (const auto& c : plan.key_columns) {
-        auto i = locate(c);
-        if (!i) return std::unexpected(i.error());
-        key_at.push_back(*i);
-      }
-    }
-    for (const auto& c : plan.value_columns) {
-      auto i = locate(c);
-      if (!i) return std::unexpected(i.error());
-      value_at.push_back(*i);
-    }
-
-    while (true) {
-      auto rec = reader->next();
+  static RowSource source(CsvReader& reader) {
+    return [&reader](std::vector<std::optional<std::string>>& row) -> std::expected<bool, Error> {
+      auto rec = reader.next();
       if (!rec) return std::unexpected(rec.error());
-      if (!rec->has_value()) break;
-      const auto& row = **rec;
-
-      std::vector<std::optional<std::string>> key, values;
-      for (std::size_t i = 0; i < key_at.size(); ++i) {
-        auto v = canonical_value(plan.key_columns[i], row[key_at[i]], plan.canonical);
-        if (!v) return std::unexpected(v.error());
-        key.push_back(std::move(*v));
-      }
-      for (std::size_t i = 0; i < value_at.size(); ++i) {
-        auto v = canonical_value(plan.value_columns[i], row[value_at[i]], plan.canonical);
-        if (!v) return std::unexpected(v.error());
-        values.push_back(std::move(*v));
-      }
-      fn(key, values);
-    }
-    return {};
+      if (!rec->has_value()) return false;
+      row = std::move(**rec);
+      return true;
+    };
   }
 
   std::string path_;

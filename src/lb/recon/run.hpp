@@ -28,6 +28,8 @@ struct Options {
   // Compare as multisets, with no key at all. Answers "the same rows?" exactly
   // and names differing rows by content rather than by identity.
   bool keyless = false;
+  // Print repair statements to stdout. Never applies them.
+  bool emit_repair_sql = false;
   std::string spill_dir;
   std::size_t spill_budget = 0;
   // Print the scan SQL for both sides and stop. The differential rig runs that

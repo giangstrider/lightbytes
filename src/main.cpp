@@ -44,6 +44,7 @@ void print_usage() {
       "  recon keys    compare membership by key: in left not right, and back\n"
       "  recon rows    compare whole rows by digest (--explain names the columns)\n"
       "                --keyless compares as multisets when neither side has a key\n"
+      "                --emit-repair-sql prints statements; it never runs them\n"
       "  recon metrics count, distinct, nulls, sum/min/max, plus declared queries\n"
       "  recon all     schema, then rows\n"
       "  cutover       final consistency steps (sequence setval, checks)\n"
@@ -82,6 +83,7 @@ struct Args {
   bool explain = false;
   bool print_sql = false;
   bool keyless = false;
+  bool emit_repair_sql = false;
   std::string spill_dir;
   std::size_t spill_budget = 0;
   std::size_t max_diffs = 20;
@@ -136,6 +138,11 @@ Args parse_args(int argc, char** argv) {
     if (std::strcmp(argv[i], "--explain") == 0) args.explain = true;
     if (std::strcmp(argv[i], "--print-sql") == 0) args.print_sql = true;
     if (std::strcmp(argv[i], "--keyless") == 0) args.keyless = true;
+    if (std::strcmp(argv[i], "--emit-repair-sql") == 0) {
+      args.emit_repair_sql = true;
+      // The repair needs per-column values, which only the second pass has.
+      args.explain = true;
+    }
     if (std::strcmp(argv[i], "--spill-dir") == 0 && i + 1 < argc) args.spill_dir = argv[i + 1];
     if (std::strcmp(argv[i], "--spill-budget") == 0 && i + 1 < argc) {
       args.spill_budget = std::strtoull(argv[i + 1], nullptr, 10);
@@ -168,6 +175,7 @@ lb::recon::Options recon_options(const Args& args) {
   o.explain = args.explain;
   o.print_sql = args.print_sql;
   o.keyless = args.keyless;
+  o.emit_repair_sql = args.emit_repair_sql;
   o.spill_dir = args.spill_dir;
   o.spill_budget = args.spill_budget;
   o.max_diffs = args.max_diffs;

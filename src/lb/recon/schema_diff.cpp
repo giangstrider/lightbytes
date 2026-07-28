@@ -108,6 +108,19 @@ std::size_t SchemaDiff::compared_columns() const {
       std::count_if(columns.begin(), columns.end(), [](const ColumnDiff& c) { return c.compared; }));
 }
 
+bool adopt_key(const RelationSchema& from, RelationSchema& into, bool cs) {
+  if (!into.key_columns.empty() || from.key_columns.empty()) return false;
+  // Only if the file actually has those columns; otherwise the key is a fiction
+  // and the comparison would fail later with a worse message.
+  for (const auto& k : from.key_columns) {
+    if (find_col(into, k, cs) == nullptr) return false;
+  }
+  into.key_columns = from.key_columns;
+  into.key_source = "adopted";
+  for (auto& c : into.columns) c.is_key = contains(into.key_columns, c.name, cs);
+  return true;
+}
+
 bool adopt_types(const RelationSchema& from, RelationSchema& into, bool cs) {
   bool adopted = false;
   for (auto& c : into.columns) {
@@ -211,6 +224,9 @@ SchemaDiff diff_schemas(RelationSchema left, RelationSchema right, const DiffOpt
          "set `[[recon.table]] key = [\"…\"]` — a warehouse table frequently has no "
          "declared primary key at all"});
     d.key_columns = present.key_columns;
+  } else if (d.left.key_columns.empty() && d.right.key_columns.empty()) {
+    // Unreachable: the branch above covers it. Kept explicit so a future edit
+    // cannot fall through to the comparison below with two empty lists.
   } else {
     std::vector<std::string> lk, rk;
     for (const auto& k : d.left.key_columns) lk.push_back(fold(k, cs));

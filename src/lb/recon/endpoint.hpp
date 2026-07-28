@@ -71,6 +71,11 @@ struct Capabilities {
   bool digest_pushdown = false;   // can compute md5() over canonical text in-engine
   bool ordered_scan = false;      // can ORDER BY key columns; otherwise we spill-sort
   bool arbitrary_sql = false;     // custom-query metrics are available
+  // Whether the endpoint has any notion of a declared key. A table does; a file
+  // does not, and that is different from a table that happens to lack one. The
+  // second is worth blocking on — somebody dropped a primary key — while the
+  // first is just what a file is, so it adopts the other side's key instead.
+  bool declares_keys = false;
 };
 
 // A column as an endpoint describes it.

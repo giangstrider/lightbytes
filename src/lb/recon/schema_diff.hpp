@@ -88,6 +88,11 @@ struct DiffOptions {
 // configured. Returns true if anything was adopted, so the report can say so.
 bool adopt_types(const RelationSchema& from, RelationSchema& into, bool case_sensitive);
 
+// Copies the key alone, for an endpoint that has no notion of one. Separate from
+// `adopt_types` because a Parquet file has perfectly good types and still no key,
+// and blocking on that would make every file comparison need configuration.
+bool adopt_key(const RelationSchema& from, RelationSchema& into, bool case_sensitive);
+
 SchemaDiff diff_schemas(RelationSchema left, RelationSchema right, const DiffOptions& opts);
 
 // Exit code for a completed comparison: 0 identical, 21 differences, 22 blocked.

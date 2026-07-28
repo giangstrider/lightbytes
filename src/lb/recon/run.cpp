@@ -171,6 +171,11 @@ std::expected<Prepared, Error> prepare(const Config& cfg, const Options& opts, M
   const bool rt = p.right->capabilities().describes_types;
   if (lt && !rt) dopts.adopted_from_left = adopt_types(*ls, *rs, dopts.case_sensitive);
   if (rt && !lt) dopts.adopted_from_right = adopt_types(*rs, *ls, dopts.case_sensitive);
+  // A file has no key concept at all, so it takes the other side's rather than
+  // blocking. A *table* missing a key still blocks: that is somebody having
+  // dropped one, which is worth stopping for.
+  if (!p.left->capabilities().declares_keys) adopt_key(*rs, *ls, dopts.case_sensitive);
+  if (!p.right->capabilities().declares_keys) adopt_key(*ls, *rs, dopts.case_sensitive);
   p.diff = diff_schemas(std::move(*ls), std::move(*rs), dopts);
 
   CanonicalOptions canon;
@@ -395,6 +400,21 @@ int run_data_compare(const Config& cfg, const Options& opts, Mode mode) {
     }
   }
 
+  if (opts.emit_repair_sql) {
+    if (opts.keyless) {
+      std::fprintf(stderr,
+                   "--emit-repair-sql needs a key: a multiset comparison can say a row is "
+                   "different but not which row to address\n");
+      return exit_code(ErrorClass::recon_incomparable);
+    }
+    std::fputs(render_repair_sql(p.diff, stats->sample_only_left, stats->sample_only_right,
+                                 explained, p.compared_columns, stats->only_left,
+                                 stats->only_right, stats->matched_differing)
+                   .c_str(),
+               stdout);
+    return stats->identical() ? 0 : exit_code(ErrorClass::recon_mismatch);
+  }
+
   const bool rows_mode = mode == Mode::rows;
   const std::string out =
       opts.json ? render_compare_json(*stats, p.diff, p.left->describe(), p.right->describe(),
@@ -552,6 +572,8 @@ int run_schema_diff(const Config& cfg, const Options& opts) {
   const bool rt = (*right_ep)->capabilities().describes_types;
   if (lt && !rt) dopts.adopted_from_left = adopt_types(*ls, *rs, dopts.case_sensitive);
   if (rt && !lt) dopts.adopted_from_right = adopt_types(*rs, *ls, dopts.case_sensitive);
+  if (!(*left_ep)->capabilities().declares_keys) adopt_key(*rs, *ls, dopts.case_sensitive);
+  if (!(*right_ep)->capabilities().declares_keys) adopt_key(*ls, *rs, dopts.case_sensitive);
 
   const SchemaDiff diff = diff_schemas(std::move(*ls), std::move(*rs), dopts);
   const std::string out = opts.json

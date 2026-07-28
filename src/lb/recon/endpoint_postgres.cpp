@@ -50,7 +50,8 @@ class PostgresEndpoint final : public IEndpoint {
     return {.describes_types = true,
             .digest_pushdown = true,
             .ordered_scan = true,
-            .arbitrary_sql = true};
+            .arbitrary_sql = true,
+            .declares_keys = true};
   }
 
   std::expected<std::vector<QualifiedName>, Error> list_relations() override {

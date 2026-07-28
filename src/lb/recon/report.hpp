@@ -43,6 +43,19 @@ std::string render_compare(const CompareStats& stats, const SchemaDiff& diff,
                            bool rows_mode, const std::vector<std::string>& compared_columns,
                            const std::vector<ExplainedRow>& explained, RecheckResult recheck);
 
+// Statements that would make the right side match the left, for a human to read
+// and run. Recon never applies them: invariant 6 is not suspended because the
+// verb sounds administrative, and a tool that both decides what is wrong and
+// fixes it has no independent check on its own canonicalisation — which is the
+// part most likely to be wrong.
+std::string render_repair_sql(const SchemaDiff& diff,
+                              const std::vector<std::vector<std::string>>& only_left,
+                              const std::vector<std::vector<std::string>>& only_right,
+                              const std::vector<ExplainedRow>& differing,
+                              const std::vector<std::string>& compared_columns,
+                              std::size_t total_only_left, std::size_t total_only_right,
+                              std::size_t total_differing);
+
 std::string render_metrics(const std::vector<MetricResult>& results, const SchemaDiff& diff,
                            const std::string& left_label, const std::string& right_label);
 std::string render_metrics_json(const std::vector<MetricResult>& results, const SchemaDiff& diff,

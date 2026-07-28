@@ -246,7 +246,18 @@ std::string render_compare(const CompareStats& stats, const SchemaDiff& diff,
   std::string out;
   out += "left   " + diff.left.name.to_string() + "  —  " + left_label + "\n";
   out += "right  " + diff.right.name.to_string() + "  —  " + right_label + "\n";
-  out += "key    " + key_list(diff.key_columns) + "\n";
+  out += "key    " + key_list(diff.key_columns);
+  // Where the key came from is as material as where the types did: a file has no
+  // key concept, so it took the other side's, and a reader who does not know
+  // that cannot judge what was joined on.
+  if (diff.left.key_source == "adopted" || diff.right.key_source == "adopted") {
+    out += "  (adopted — " +
+           std::string(diff.left.key_source == "adopted" ? "the left" : "the right") +
+           " endpoint declares no key of its own)";
+  } else if (!diff.left.key_source.empty()) {
+    out += "  (" + diff.left.key_source + ")";
+  }
+  out += "\n";
   if (!diff.types_adopted_from.empty()) {
     out += "types  adopted from the " + diff.types_adopted_from +
            " side; the other endpoint declares none of its own\n";
@@ -461,6 +472,100 @@ std::string render_metrics_json(const std::vector<MetricResult>& results, const 
     out += (i + 1 < results.size() ? ",\n" : "\n");
   }
   out += "  ]\n}\n";
+  return out;
+}
+
+}  // namespace lb::recon
+
+// --- repair SQL --------------------------------------------------------------
+
+namespace lb::recon {
+namespace {
+
+std::string sql_lit(const std::optional<std::string>& v) {
+  if (!v.has_value()) return "NULL";
+  std::string out = "'";
+  for (const char c : *v) {
+    if (c == '\'') out.push_back('\'');
+    out.push_back(c);
+  }
+  return out + "'";
+}
+
+std::string key_predicate(const SchemaDiff& diff, const std::vector<std::string>& key) {
+  std::string s;
+  for (std::size_t i = 0; i < diff.key_columns.size() && i < key.size(); ++i) {
+    s += (s.empty() ? "" : " AND ") + diff.key_columns[i] + " = " + sql_lit(key[i]);
+  }
+  return s;
+}
+
+}  // namespace
+
+std::string render_repair_sql(const SchemaDiff& diff,
+                              const std::vector<std::vector<std::string>>& only_left,
+                              const std::vector<std::vector<std::string>>& only_right,
+                              const std::vector<ExplainedRow>& differing,
+                              const std::vector<std::string>& compared_columns,
+                              std::size_t total_only_left, std::size_t total_only_right,
+                              std::size_t total_differing) {
+  (void)compared_columns;
+  const std::string target = diff.right.name.to_string();
+
+  std::string out;
+  out += "-- Repair statements for " + target + ", against " + diff.left.name.to_string() + ".\n";
+  out += "-- NOTHING HAS BEEN APPLIED. Read every line before running any of it.\n";
+  out += "--\n";
+  out += "-- These are generated from the same canonical rendering that decided the two\n";
+  out += "-- sides differ. If that rendering is wrong, these statements are wrong in\n";
+  out += "-- exactly the same way and will destroy correct data — which is why recon\n";
+  out += "-- prints them and never runs them.\n";
+  out += "--\n";
+  out += "-- Rows only in the left are NOT emitted as INSERTs: recon reads the digest,\n";
+  out += "-- not the row, so it does not have the values to insert. Re-replicate or\n";
+  out += "-- re-snapshot those keys instead.\n";
+
+  if (diff.key_columns.empty()) {
+    out += "\n-- No key: there is nothing to address a row by, so no repair can be written.\n";
+    return out;
+  }
+
+  if (!only_right.empty()) {
+    out += "\n-- Present at the destination and not at the source (" +
+           std::to_string(total_only_right) + " total, " + std::to_string(only_right.size()) +
+           " shown).\n";
+    for (const auto& k : only_right) {
+      out += "DELETE FROM " + target + " WHERE " + key_predicate(diff, k) + ";\n";
+    }
+  }
+
+  if (!differing.empty()) {
+    out += "\n-- Rows present on both sides whose values differ (" +
+           std::to_string(total_differing) + " total, " + std::to_string(differing.size()) +
+           " shown). The values are the LEFT side's, canonically rendered — check the\n";
+    out += "-- rendering against the destination's own types before running these.\n";
+    for (const auto& row : differing) {
+      std::string sets;
+      for (const auto& c : row.cells) {
+        sets += (sets.empty() ? "" : ", ") + c.column + " = " + sql_lit(c.left);
+      }
+      if (sets.empty()) continue;
+      out += "UPDATE " + target + " SET " + sets + " WHERE " + key_predicate(diff, row.key) + ";\n";
+    }
+  }
+
+  if (!only_left.empty()) {
+    out += "\n-- Missing at the destination (" + std::to_string(total_only_left) +
+           " total, " + std::to_string(only_left.size()) + " shown). No INSERT is written for\n";
+    out += "-- these; the keys are listed so they can be re-replicated.\n";
+    for (const auto& k : only_left) {
+      out += "--   " + key_predicate(diff, k) + "\n";
+    }
+  }
+
+  if (only_right.empty() && differing.empty() && only_left.empty()) {
+    out += "\n-- Nothing to repair.\n";
+  }
   return out;
 }
 

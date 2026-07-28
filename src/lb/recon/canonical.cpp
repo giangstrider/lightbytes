@@ -345,6 +345,15 @@ std::vector<std::string> session_setup(EndpointKind engine) {
       // session's TimeZone. Set anyway, so a `--explain` dump of raw values reads
       // the same as the digest that flagged it.
       return {"SET TIME ZONE 'UTC'"};
+    case EndpointKind::duckdb:
+    case EndpointKind::parquet:
+      // Not hygiene either. DuckDB renders TIMESTAMP WITH TIME ZONE in the
+      // machine's local zone, so a Parquet file read on a +07 laptop produced
+      // '2026-01-01 07:00:01+07' for an instant Postgres called
+      // '2026-01-01 00:00:01'. The canonicaliser refused it rather than
+      // converting — which is what surfaced this — and pinning the session is
+      // the actual fix.
+      return {"SET TimeZone='UTC'"};
     default:
       return {};
   }

@@ -105,9 +105,12 @@ add_library(lb_core
   src/lb/recon/compat.cpp
   src/lb/recon/endpoint.cpp
   src/lb/recon/endpoint_clickhouse.cpp
+  src/lb/recon/duckdb_api.cpp
   src/lb/recon/endpoint_csv.cpp
+  src/lb/recon/endpoint_duckdb.cpp
   src/lb/recon/endpoint_mysql.cpp
   src/lb/recon/endpoint_postgres.cpp
+  src/lb/recon/local_scan.cpp
   src/lb/recon/metrics.cpp
   src/lb/recon/native_types.cpp
   src/lb/recon/report.cpp
@@ -209,6 +212,7 @@ if(LB_BUILD_TESTS)
     tests/test_recon_compat.cpp
     tests/test_recon_native_types.cpp
     tests/test_recon_csv.cpp
+    tests/test_recon_duckdb.cpp
     tests/test_recon_metrics.cpp
     tests/test_recon_scan.cpp
     tests/test_recon_spill.cpp

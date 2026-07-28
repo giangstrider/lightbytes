@@ -284,6 +284,9 @@ src_psql -c "ALTER DATABASE app SET timezone TO 'UTC'" >/dev/null
 docker exec -i "${SRC}" psql -U lb -d app -v ON_ERROR_STOP=1 \
   -c "\copy (SELECT * FROM orders ORDER BY id) TO '/tmp/orders.csv' CSV HEADER" >/dev/null
 docker cp "${SRC}:/tmp/orders.csv" "${WORKDIR}/orders.csv" >/dev/null
+# Phases 14 and 15 deliberately damage the copy above; the DuckDB fixtures need
+# an undamaged one.
+cp "${WORKDIR}/orders.csv" "${WORKDIR}/orders_clean.csv"
 
 PGT="postgres://lb:lb@127.0.0.1:${SRC_PORT}/app#public.orders"
 CSVT="csv://${WORKDIR}/orders.csv"
@@ -384,5 +387,56 @@ run "${LIGHTBYTES_BIN}" recon rows --keyless --spill-budget 512 \
 expect_code 0 "spilled CSV against the table it came from"
 expect_out "rows right            500" "the spilled run kept every row"
 expect_out "the two sides hold the same rows" "spilling did not change the answer"
+
+# --- 21. DuckDB-backed formats -------------------------------------------------
+
+# DuckDB is optional by design — dlopen'd, not linked — so these phases skip when
+# it is absent. Loudly: a phase that quietly does nothing is a check the reader
+# believes happened.
+if ! command -v duckdb >/dev/null 2>&1; then
+  printf '\nSKIPPED phases 21-23: the duckdb CLI is not installed, so no Parquet fixture\n'
+  printf 'can be built. Install it (brew install duckdb / apt install duckdb) to run them.\n'
+else
+say "21. a Parquet file against the table it came from"
+# The fixture is built by the duckdb CLI, not by the code under test, and with
+# the session pinned to UTC — DuckDB renders an instant in the machine's local
+# zone otherwise, which the canonicaliser refuses rather than converting.
+duckdb -c "SET TimeZone='UTC';
+  COPY (SELECT CAST(id AS BIGINT) AS id, sku, CAST(amount AS DECIMAL(12,2)) AS amount,
+               note, CAST(placed AS TIMESTAMPTZ) AS placed
+        FROM read_csv_auto('${WORKDIR}/orders_clean.csv', allow_quoted_nulls=false))
+  TO '${WORKDIR}/orders.parquet' (FORMAT parquet);" >/dev/null
+
+PQT="parquet://${WORKDIR}/orders.parquet"
+run "${LIGHTBYTES_BIN}" recon rows --left "${PGT}" --right "${PQT}"
+expect_code 0 "table against its own Parquet"
+expect_out "the two sides hold the same rows" "table against its own Parquet"
+expect_out "DuckDB" "the Parquet endpoint names its reader"
+# A Parquet file has real types and still no key. Blocking on that would make
+# every file comparison need configuration, so the key is adopted — and the
+# report has to say so.
+expect_out "adopted" "the key was adopted for a file with no key concept"
+
+say "22. one changed value in the Parquet is caught and named"
+duckdb -c "SET TimeZone='UTC';
+  COPY (SELECT id, sku, CASE WHEN id=7 THEN amount+0.01 ELSE amount END AS amount, note, placed
+        FROM read_parquet('${WORKDIR}/orders.parquet'))
+  TO '${WORKDIR}/orders2.parquet' (FORMAT parquet);" >/dev/null
+run "${LIGHTBYTES_BIN}" recon rows --left "${PGT}" --right "parquet://${WORKDIR}/orders2.parquet" \
+  --explain
+expect_code 21 "a changed Parquet value"
+expect_out "matched, differing    1" "exactly one row differs"
+expect_out "amount" "--explain names the column"
+
+say "23. the two CSV readers must agree on the same file"
+# The built-in reader and DuckDB's are two independent paths over one file. If
+# they disagree the answer depends on which URI scheme was typed, which is the
+# worst possible property for a reconciliation tool.
+run "${LIGHTBYTES_BIN}" recon rows --keyless \
+  --left "csv://${WORKDIR}/orders_clean.csv#orders_clean.csv" \
+  --right "duckdb://${WORKDIR}/orders_clean.csv#orders_clean.csv"
+expect_code 0 "the built-in and DuckDB CSV readers agree"
+expect_out "the two sides hold the same rows" "the built-in and DuckDB CSV readers agree"
+fi
 
 say "recon data rig passed (postgres:${PG_VERSION})"

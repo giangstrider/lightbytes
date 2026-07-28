@@ -9,6 +9,7 @@
 #include "lb/config.hpp"
 #include "lb/error.hpp"
 #include "lb/pipeline.hpp"
+#include "lb/recon/run.hpp"
 #include "lb/resync.hpp"
 #include "lb/snapshot.hpp"
 #include "lb/setup_source.hpp"
@@ -38,12 +39,27 @@ void print_usage() {
       "  resync        rebuild one table and swap it in (--table schema.name)\n"
       "  status        show lag, watermarks, slot health\n"
       "  doctor        explain current alerts with remediation\n"
+      "  inspect       show one relation's schema (--table, --side left|right)\n"
+      "  recon schema  compare two schemas (only what differs; --all for every column)\n"
+      "  recon keys    compare membership by key: in left not right, and back\n"
+      "  recon rows    compare whole rows by digest (--explain names the columns)\n"
+      "                --keyless compares as multisets when neither side has a key\n"
+      "                --emit-repair-sql prints statements; it never runs them\n"
+      "                --out FILE writes EVERY difference (csv|ndjson); the summary\n"
+      "                on stdout stays, but --max-diffs never truncates the file\n"
+      "  recon metrics count, distinct, nulls, sum/min/max, plus declared queries\n"
+      "  recon all     schema, then rows\n"
       "  cutover       final consistency steps (sequence setval, checks)\n"
-      "  version       print version\n");
+      "  version       print version\n"
+      "\n"
+      "reconciliation endpoints default to the configured source and sink; override\n"
+      "with --left/--right URIs, e.g. --right 'clickhouse://user@host:8123/cdc'.\n"
+      "exit codes: 21 differences found, 22 the two cannot be compared.\n");
 }
 
 struct Args {
   std::string command;
+  std::string subcommand;
   std::string config_path = "lightbytes.toml";
   bool offline = false;
   bool verbose = false;
@@ -59,12 +75,39 @@ struct Args {
   std::string table;
   bool drop_replaced = false;
   int max_rounds = 0;
+  std::string right_table;
+  std::string left_uri;
+  std::string right_uri;
+  std::string side = "left";
+  bool json = false;
+  bool list = false;
+  bool force = false;
+  bool explain = false;
+  bool print_sql = false;
+  bool keyless = false;
+  bool emit_repair_sql = false;
+  std::string out_path;
+  std::string out_format = "csv";
+  bool show_all_columns = false;
+  std::string spill_dir;
+  std::size_t spill_budget = 0;
+  std::size_t max_diffs = 20;
+  std::size_t page = 10000;
+  std::string where;
+  int recheck_after = -1;
 };
 
 Args parse_args(int argc, char** argv) {
   Args args;
   if (argc >= 2) args.command = argv[1];
-  for (int i = 2; i < argc; ++i) {
+  // `recon <mode>`: the only two-word verb, so the subcommand is read only when
+  // argv[2] is not a flag.
+  int first_flag = 2;
+  if (argc >= 3 && args.command == "recon" && argv[2][0] != '-') {
+    args.subcommand = argv[2];
+    first_flag = 3;
+  }
+  for (int i = first_flag; i < argc; ++i) {
     if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) args.config_path = argv[i + 1];
     if (std::strcmp(argv[i], "--offline") == 0) args.offline = true;
     if (std::strcmp(argv[i], "--verbose") == 0) args.verbose = true;
@@ -90,8 +133,67 @@ Args parse_args(int argc, char** argv) {
     if (std::strcmp(argv[i], "--max-rounds") == 0 && i + 1 < argc) {
       args.max_rounds = static_cast<int>(std::strtol(argv[i + 1], nullptr, 10));
     }
+    if (std::strcmp(argv[i], "--right-table") == 0 && i + 1 < argc) args.right_table = argv[i + 1];
+    if (std::strcmp(argv[i], "--left") == 0 && i + 1 < argc) args.left_uri = argv[i + 1];
+    if (std::strcmp(argv[i], "--right") == 0 && i + 1 < argc) args.right_uri = argv[i + 1];
+    if (std::strcmp(argv[i], "--side") == 0 && i + 1 < argc) args.side = argv[i + 1];
+    if (std::strcmp(argv[i], "--json") == 0) args.json = true;
+    if (std::strcmp(argv[i], "--list") == 0) args.list = true;
+    if (std::strcmp(argv[i], "--force") == 0) args.force = true;
+    if (std::strcmp(argv[i], "--explain") == 0) args.explain = true;
+    if (std::strcmp(argv[i], "--print-sql") == 0) args.print_sql = true;
+    if (std::strcmp(argv[i], "--keyless") == 0) args.keyless = true;
+    if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) args.out_path = argv[i + 1];
+    if (std::strcmp(argv[i], "--out-format") == 0 && i + 1 < argc) args.out_format = argv[i + 1];
+    if (std::strcmp(argv[i], "--all") == 0) args.show_all_columns = true;
+    if (std::strcmp(argv[i], "--emit-repair-sql") == 0) {
+      args.emit_repair_sql = true;
+      // The repair needs per-column values, which only the second pass has.
+      args.explain = true;
+    }
+    if (std::strcmp(argv[i], "--spill-dir") == 0 && i + 1 < argc) args.spill_dir = argv[i + 1];
+    if (std::strcmp(argv[i], "--spill-budget") == 0 && i + 1 < argc) {
+      args.spill_budget = std::strtoull(argv[i + 1], nullptr, 10);
+    }
+    if (std::strcmp(argv[i], "--max-diffs") == 0 && i + 1 < argc) {
+      args.max_diffs = std::strtoull(argv[i + 1], nullptr, 10);
+    }
+    if (std::strcmp(argv[i], "--page") == 0 && i + 1 < argc) {
+      args.page = std::strtoull(argv[i + 1], nullptr, 10);
+    }
+    if (std::strcmp(argv[i], "--where") == 0 && i + 1 < argc) args.where = argv[i + 1];
+    if (std::strcmp(argv[i], "--recheck") == 0) args.recheck_after = 0;
+    if (std::strcmp(argv[i], "--recheck-after") == 0 && i + 1 < argc) {
+      args.recheck_after = static_cast<int>(std::strtol(argv[i + 1], nullptr, 10));
+    }
   }
   return args;
+}
+
+lb::recon::Options recon_options(const Args& args) {
+  lb::recon::Options o;
+  o.table = args.table;
+  o.right_table = args.right_table;
+  o.left_uri = args.left_uri;
+  o.right_uri = args.right_uri;
+  o.side = args.side == "right" ? lb::recon::Side::right : lb::recon::Side::left;
+  o.json = args.json;
+  o.list = args.list;
+  o.force = args.force;
+  o.explain = args.explain;
+  o.print_sql = args.print_sql;
+  o.keyless = args.keyless;
+  o.out_path = args.out_path;
+  o.out_format = args.out_format;
+  o.show_all_columns = args.show_all_columns;
+  o.emit_repair_sql = args.emit_repair_sql;
+  o.spill_dir = args.spill_dir;
+  o.spill_budget = args.spill_budget;
+  o.max_diffs = args.max_diffs;
+  o.page = args.page > 0 ? args.page : 10000;
+  o.where = args.where;
+  o.recheck_after = args.recheck_after;
+  return o;
 }
 
 int cmd_snapshot(const Args& args) {
@@ -321,6 +423,72 @@ int cmd_doctor(const Args& args) {
   return worst == 2 ? lb::exit_code(lb::ErrorClass::slot) : 0;
 }
 
+// Reconciliation is the one verb family that can run with no config file at all:
+// two URIs are a complete description of what to compare. Anything less falls
+// back to the configured pipeline, where the source is the left and the sink the
+// right.
+std::expected<lb::Config, int> load_config_for_recon(const Args& args, bool fully_specified) {
+  auto cfg = lb::Config::load(args.config_path);
+  if (!cfg) {
+    if (fully_specified) return lb::Config{};
+    std::fprintf(stderr, "config: %s\n", cfg.error().message.c_str());
+    std::fprintf(stderr,
+                 "  (or give both endpoints inline: --left <uri> --right <uri>)\n");
+    return std::unexpected(lb::exit_code(cfg.error().cls));
+  }
+  // Deliberately not validate()d: recon reads, so a config with no sink or an
+  // unparsable memory limit is still a perfectly good description of a source.
+  return *cfg;
+}
+
+int cmd_inspect(const Args& args) {
+  // Only the side being inspected has to be reachable, so only its URI counts
+  // towards "needs no config file".
+  const bool specified =
+      args.side == "right" ? !args.right_uri.empty() : !args.left_uri.empty();
+  auto cfg = load_config_for_recon(args, specified);
+  if (!cfg) return cfg.error();
+  return lb::recon::run_inspect(*cfg, recon_options(args));
+}
+
+int cmd_recon(const Args& args) {
+  if (args.subcommand.empty() || args.subcommand == "schema") {
+    auto cfg = load_config_for_recon(args, !args.left_uri.empty() && !args.right_uri.empty());
+    if (!cfg) return cfg.error();
+    return lb::recon::run_schema_diff(*cfg, recon_options(args));
+  }
+  if (args.subcommand == "keys" || args.subcommand == "rows") {
+    auto cfg = load_config_for_recon(args, !args.left_uri.empty() && !args.right_uri.empty());
+    if (!cfg) return cfg.error();
+    return lb::recon::run_data_compare(
+        *cfg, recon_options(args),
+        args.subcommand == "rows" ? lb::recon::Mode::rows : lb::recon::Mode::keys);
+  }
+  if (args.subcommand == "all") {
+    // Stops at the first stage that makes the next one meaningless: a blocked
+    // schema means the key columns are not agreed, and a key comparison that
+    // finds nothing in common makes a row comparison pure noise.
+    auto cfg = load_config_for_recon(args, !args.left_uri.empty() && !args.right_uri.empty());
+    if (!cfg) return cfg.error();
+    const int schema_code = lb::recon::run_schema_diff(*cfg, recon_options(args));
+    if (schema_code == lb::exit_code(lb::ErrorClass::recon_incomparable) && !args.force) {
+      return schema_code;
+    }
+    std::printf("\n");
+    const int rows_code =
+        lb::recon::run_data_compare(*cfg, recon_options(args), lb::recon::Mode::rows);
+    return rows_code != 0 ? rows_code : schema_code;
+  }
+  if (args.subcommand == "metrics") {
+    auto cfg = load_config_for_recon(args, !args.left_uri.empty() && !args.right_uri.empty());
+    if (!cfg) return cfg.error();
+    return lb::recon::run_metrics(*cfg, recon_options(args));
+  }
+  std::fprintf(stderr, "unknown recon mode '%s' (schema, keys, rows, metrics, all)\n",
+               args.subcommand.c_str());
+  return lb::exit_code(lb::ErrorClass::config);
+}
+
 int cmd_check(const Args& args) {
   std::printf("lightbytes check — config: %s\n\n", args.config_path.c_str());
 
@@ -383,6 +551,12 @@ int main(int argc, char** argv) {
   }
   if (args.command == "setup-source") {
     return cmd_setup_source(args);
+  }
+  if (args.command == "inspect") {
+    return cmd_inspect(args);
+  }
+  if (args.command == "recon") {
+    return cmd_recon(args);
   }
   if (args.command == "cutover") {
     std::fprintf(stderr, "lightbytes %s: not implemented yet (M0 harness)\n",

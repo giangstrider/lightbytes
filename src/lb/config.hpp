@@ -145,6 +145,65 @@ struct RecoveryConfig {
   std::string on_slot_invalidation = "resnapshot";
 };
 
+// Reconciliation (DESIGN §17.9). Every field is optional: with no [recon]
+// section at all, the left endpoint is the configured source and the right is
+// the configured sink, so an existing deployment reconciles with no new
+// configuration.
+struct ReconEndpointConfig {
+  std::string kind;  // postgres | mysql | clickhouse | csv | parquet | …
+  std::string dsn;
+  std::string host;
+  std::uint16_t port = 0;
+  std::string user;
+  std::string password;
+  std::string database;
+  std::string url;
+  std::string path;
+  std::string tls = "preferred";
+  std::string tls_ca_file;
+  // Qualifies an unqualified table name. The Postgres search path is never
+  // consulted: recon says which schema it read.
+  std::string schema;
+};
+
+struct ReconTableConfig {
+  std::string left;   // "public.orders"
+  std::string right;  // "ORDERS" — empty means the same name
+  // Overrides both sides' keys, for a destination that declares none.
+  std::vector<std::string> key;
+  std::vector<std::string> exclude_columns;
+  // Without this, a float column is reported and left out of the comparison
+  // rather than compared exactly — which would report drift on every healthy
+  // pipeline (DESIGN §17.4).
+  std::string float_tolerance;
+  std::string where;
+};
+
+// A declared metric pair. Custom SQL is run verbatim on each side and compared
+// as a result set under the canonical rendering, so a one-row aggregate and a
+// thousand-row GROUP BY work identically.
+struct ReconMetricConfig {
+  std::string name;
+  std::string left;
+  std::string right;
+  std::string compare = "exact";  // exact | tolerance:<n> | pct:<n>
+};
+
+struct ReconConfig {
+  std::optional<ReconEndpointConfig> left;
+  std::optional<ReconEndpointConfig> right;
+  std::vector<ReconTableConfig> tables;
+  std::vector<ReconMetricConfig> metrics;
+  // Warehouses upper-case everything, so column names match case-insensitively
+  // unless told otherwise.
+  bool case_sensitive = false;
+  bool json_as_text = false;
+
+  // The entry for a table, matched on either side's name. Null when none is
+  // declared, which is the normal case.
+  const ReconTableConfig* find(std::string_view table) const;
+};
+
 struct Config {
   SourceKind source_kind = SourceKind::postgres;
   // Valid when source_kind == postgres. Stays a concrete member rather than a
@@ -164,6 +223,7 @@ struct Config {
   Limits limits;
   HeartbeatConfig heartbeat;
   RecoveryConfig recovery;
+  ReconConfig recon;
 
   static std::expected<Config, Error> load(const std::string& path);
 

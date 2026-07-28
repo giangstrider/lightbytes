@@ -76,6 +76,32 @@ jobs:
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_resync_rig.sh ./build/lightbytes
       - name: Invalidation rig — recover from a lost slot (postgres:${{ matrix.pg }})
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_invalidation_rig.sh ./build/lightbytes
+      # Runs across the whole matrix because it reads pg_attribute, pg_collation
+      # and the replica-identity index — catalog surface that has moved between
+      # versions before, which is how `status` came to be broken on PG16 alone.
+      - name: Recon schema rig — inspect and compare schemas (postgres:${{ matrix.pg }})
+        run: PG_VERSION=${{ matrix.pg }} tests/integration/run_recon_schema_rig.sh ./build/lightbytes
+      # The data rig's Parquet phases skip themselves without DuckDB, and a phase
+      # that quietly does nothing is a check nobody is getting. Installed once,
+      # on the run that exercises them.
+      - name: Install DuckDB (for the recon Parquet phases)
+        if: matrix.pg == 17
+        run: |
+          curl -fsSL -o /tmp/duckdb.zip \
+            https://github.com/duckdb/duckdb/releases/latest/download/duckdb_cli-linux-amd64.zip
+          sudo unzip -o -d /usr/local/bin /tmp/duckdb.zip
+          curl -fsSL -o /tmp/libduckdb.zip \
+            https://github.com/duckdb/duckdb/releases/latest/download/libduckdb-linux-amd64.zip
+          sudo unzip -o -d /usr/local/lib /tmp/libduckdb.zip
+          sudo ldconfig
+          duckdb -c "SELECT 1" >/dev/null
+      - name: Recon data rig — compare a replicated table, then damage it (postgres:${{ matrix.pg }})
+        run: PG_VERSION=${{ matrix.pg }} tests/integration/run_recon_data_rig.sh ./build/lightbytes
+      # The canonical rendering does not vary with the Postgres version, and this
+      # one costs three containers plus a Python cross-check, so once is enough.
+      - name: Recon canonical rig — three engines and Python must agree (postgres:17 only)
+        if: matrix.pg == 17
+        run: tests/integration/run_recon_canonical_rig.sh ./build/lightbytes
       # Needs real history to check out the previous revision from, so it cannot
       # run on the default shallow clone.
       - name: Fetch history for the upgrade rig

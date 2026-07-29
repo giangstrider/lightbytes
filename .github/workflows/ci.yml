@@ -206,12 +206,8 @@ jobs:
           -DCMAKE_CXX_COMPILER=clang++-19
           -DLB_FUZZ=ON -DLB_BUILD_TESTS=OFF
       - name: Build fuzz targets
-        # -j2 for the same reason as the sanitize job: a libFuzzer + ASan + UBSan
-        # Debug build of this many translation units does not fit a full -j on a
-        # 4-core runner, and the symptom is a job that hangs or is killed rather
-        # than a compile error anyone can read.
         run: >
-          cmake --build build -j2 --target fuzz_pgoutput fuzz_json fuzz_mysql_packet
+          cmake --build build -j --target fuzz_pgoutput fuzz_json fuzz_mysql_packet
           fuzz_avro fuzz_parquet
       - name: Fuzz the pgoutput parser
         # The dictionary matters more than the run length here: every frame is

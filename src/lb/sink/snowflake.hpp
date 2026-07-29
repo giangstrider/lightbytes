@@ -11,6 +11,7 @@
 #include "lb/lsn.hpp"
 #include "lb/net/http.hpp"
 #include "lb/sink/sigv4.hpp"
+#include "lb/sink/sink.hpp"
 #include "lb/sink/snowflake_auth.hpp"
 
 namespace lb::sink {
@@ -65,27 +66,31 @@ std::string copy_into_sql(const RelationInfo& rel, const SnowflakeConfig& cfg,
 // unchanged-TOAST mask keeps large untouched values intact.
 std::string merge_sql(const RelationInfo& rel, const SnowflakeConfig& cfg);
 
-// Rows are encoded as Parquet: Snowflake bills serverless ingest on
-// UNCOMPRESSED bytes for text formats but observed size for binary ones, and
-// CSV inflates values ~1.5-2x on the way in.
-std::string encode_batch_parquet(const RelationInfo& rel,
-                                 const std::vector<const ColumnBatch*>& batches);
+// Rows are encoded as Parquet by the shared journal encoder (sink/journal.hpp):
+// Snowflake bills serverless ingest on UNCOMPRESSED bytes for text formats but on
+// observed size for binary ones, and CSV inflates values ~1.5-2x on the way in.
+// Snowflake asks for upper-cased column names; the file is otherwise identical to
+// the one every other file-staged sink writes.
 
 // --- the sink itself --------------------------------------------------------
 
-class SnowflakeSink {
+class SnowflakeSink final : public ISink {
  public:
   static std::expected<SnowflakeSink, Error> open(SnowflakeConfig cfg, std::string pipeline_id);
 
   SnowflakeSink(SnowflakeSink&&) noexcept = default;
   SnowflakeSink& operator=(SnowflakeSink&&) noexcept = default;
 
-  std::expected<void, Error> ensure_metadata();
-  std::expected<Lsn, Error> read_watermark();
+  std::expected<void, Error> ensure_metadata() override;
+  std::expected<Position, Error> read_watermark() override;
 
   // Encodes, uploads, and loads each relation's batches, then advances the
   // watermark. UNVERIFIED against a live account.
-  std::expected<std::size_t, Error> apply(const std::vector<BatchPtr>& batches);
+  std::expected<ApplyStats, Error> apply(const std::vector<BatchPtr>& batches) override;
+  std::expected<void, Error> advance_watermark(const Position& pos) override;
+  std::expected<void, Error> ensure_target_table(const RelationInfo& rel) override;
+  bool set_redirect(RelationRedirect) override { return false; }
+  std::string describe() const override;
 
   // Runs the journal -> final table MERGE for every touched relation.
   std::expected<void, Error> normalize();
@@ -105,7 +110,9 @@ class SnowflakeSink {
   std::string pipeline_id_;
   SnowflakeJwt jwt_;
   net::HttpClient http_;
-  Lsn watermark_;
+  // A Position, not an Lsn: the boundary type carries its kind, so a foreign ordinal cannot
+  // read back as a WAL position.
+  Position watermark_;
   std::vector<std::uint32_t> touched_relations_;
 };
 

@@ -17,8 +17,15 @@ Full architecture: [DESIGN.md](DESIGN.md). Research behind it:
 
 ## Current state
 
-Postgres → Postgres works and is rig-verified on PG 13–17. Snowflake is
-**experimental** (see the caveat in `src/lb/sink/snowflake.hpp`).
+Postgres → Postgres works and is rig-verified on PG 13–17. **MySQL → Postgres** works
+and is rig-verified on MySQL 8.0, every verb. The **S3** and **ClickHouse**
+sinks are rig-verified, for a Postgres source only — they refuse another source by name,
+because their keys, version column and progress record are all Postgres-LSN-shaped.
+**Snowflake, BigQuery and Databricks are EXPERIMENTAL** — built, unit-tested and reachable
+from `run` (which prints a warning), but no HTTP path has ever been executed against a live
+account. Each header carries a banner listing exactly what is tested and what is not; keep
+those honest. Exactly one `[sink.*]` may be configured — `make_sink` applies the first, so a
+second would be silently ignored.
 
 ```
 lightbytes check         12 preflights against source and sink
@@ -64,20 +71,26 @@ python3 -m venv /tmp/lbverify && /tmp/lbverify/bin/pip install pyarrow pyjwt cry
 
 Two tiers, and both matter:
 
-- **Unit** (`tests/`, ~92 cases) — a dependency-free harness in `lb_test.hpp`.
+- **Unit** (`tests/`, ~204 cases) — a dependency-free harness in `lb_test.hpp`.
   `LB_TEST(name)` registers, `LB_CHECK(expr)` asserts.
 - **Integration rigs** (`tests/integration/*.sh`) — real Postgres in Docker.
   These are where the real bugs have been found; every bug fixed so far came
-  from a rig, not from unit tests.
+  from a rig, or from writing one.
+- The **pipeline loop is now injectable** (`run_pipeline_loop(ISource&, ISink&, …)`),
+  so its ordering rules — apply before acknowledge, never advance while the source
+  holds rows — are unit-tested against fakes in `tests/test_pipeline_loop.cpp`. A
+  rig only sees the outcome, so it cannot tell a correct order from a lucky one;
+  put loop-ordering assertions here and end-to-end equality in a rig.
 
 ```sh
-for r in check cdc snapshot ddl heartbeat resync invalidation; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
+for r in check cdc snapshot ddl heartbeat resync invalidation upgrade s3 clickhouse; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
 PG_VERSION=13 tests/integration/run_cdc_rig.sh ./build/lightbytes   # oldest supported
+for r in cdc snapshot purge resync; do tests/integration/run_mysql_${r}_rig.sh ./build/lightbytes; done
 ```
 
-CI runs everything across PG 13/14/15/16/17, plus ASan/TSan, a libFuzzer run on
-the pgoutput parser, and a fully static musl build that the rigs are then run
-against. Nothing is parked.
+CI runs everything across PG 13/14/15/16/17, plus ASan/TSan, libFuzzer runs on
+the pgoutput, JSON and MySQL protocol parsers, and a fully static musl build that the rigs are
+then run against. Nothing is parked.
 
 ### How to test here
 
@@ -143,6 +156,17 @@ that the kill actually interrupted something.
 - **A hard-killed predecessor holds the slot for a few seconds.** The pipeline
   retries `START_REPLICATION` on "is active for PID" — that retry is what makes
   crash restart hands-free.
+- **Rigs use fixed host ports, so ad-hoc debugging containers collide with them.** A leftover
+  container holding 54402 made the heartbeat, invalidation and S3 rigs all fail at startup with a
+  docker networking error that looks nothing like a port conflict. `docker rm -f -v $(docker ps
+  -aq)` before a regression run, or the failures read as a code regression. The rig ports are
+  env-overridable (`SRC_PORT`, `DST_PORT`, ...) if two runs must overlap.
+- **`docker rm -f` without `-v` leaks the container's data volume, and the suite dies of
+  it.** Every rig creates an anonymous volume for its Postgres or MySQL data directory.
+  416 of them, 34.5 GB, was enough that every rig started failing with "postgres never
+  became ready" — which reads as a broken pipeline, not a full disk. All the cleanup traps
+  now use `docker rm -f -v`. If rigs start failing at startup en masse, check
+  `docker system df` before the code.
 - **`pg_isready` lies during initdb.** It can succeed against the temporary
   bootstrap server before the target database exists; rigs query the database.
 - **"Caught up" is not "nothing pending".** The pivot can hold committed rows in
@@ -192,6 +216,175 @@ that the kill actually interrupted something.
   invariant 2 used as a synchronisation primitive. Take the table lock FIRST
   though: an apply transaction already in flight holds the table and is on its
   way to the row, so grabbing the row first deadlocks against it.
+- **Never compare positions of different kinds, and never store one where another is
+  expected.** A MySQL binlog ordinal written into `apply_progress.last_applied_commit_lsn`
+  reads back as a Postgres LSN, and the sink's replay guard then drops every row whose
+  ordinal is below it — silently, reporting `rows_applied=0` and no error. `Position`
+  carries its kind for exactly this reason; the loop and the metadata row have to respect
+  it, which they do not yet (see the gap list in docs/STATUS.md).
+- **A binlog value decoder cannot be verified by reading it.** Three of the five bugs
+  in the first version produced values that looked entirely reasonable — a date in the
+  wrong century, a decimal with leading zeros, a time off by a fraction. The only test
+  that finds these is decoding a value from the binlog and comparing it against the
+  same value read through a text query, because the pipeline requires those two paths
+  to agree: the snapshot reads rows with `SELECT` and CDC decodes them from the log.
+- **The binlog checksum algorithm must be known before the stream starts.** MySQL
+  sends an artificial ROTATE ahead of the FORMAT_DESCRIPTION event, so learning the
+  algorithm from the format leaves the first event's trailer unstripped. Read
+  `@@GLOBAL.binlog_checksum` up front. Related: a TABLE_MAP post-header length of 6
+  means a **4-byte** table id (pre-5.1.4); modern servers say 8 and use six bytes —
+  the test reads backwards from what you would guess.
+- **MySQL sends its greeting in the clear, so TLS upgrades an existing socket.**
+  The first response carries only the capability block — no user, no password — and
+  the credentials go over the encrypted channel afterwards. That is why
+  `net::Stream` exists: the protocol is written once against bytes and the same
+  connection changes underneath it. Related: `caching_sha2_password` falls back to
+  sending the password in cleartext when the server's cache misses, so without TLS
+  this client refuses instead (RSA key exchange is deliberately not implemented).
+- **A sink that replaces whole rows cannot be handed an unchanged-TOAST
+  placeholder.** ReplacingMergeTree has no read-modify-write: the placeholder row
+  wins the version comparison and the merge discards the row holding the real
+  value — silently, whenever a background merge happens to run, so `SELECT` looks
+  right until it doesn't. The ClickHouse sink therefore resolves every masked cell
+  *before* inserting (batch-scoped backfill, then one `FINAL` point lookup per
+  relation, then a loud error) and never lets a placeholder land. Any future sink
+  without per-column merge semantics inherits this.
+- **A big value is not a TOASTed value: Postgres compresses before it moves
+  anything out of line.** `repeat('bio-', 600)` is 2400 characters that store in
+  **41 bytes** and stay in the main tuple, so the walsender resends the whole
+  value on every UPDATE and `unchanged-toast-datum` never appears. The CDC rig's
+  TOAST phase was built on exactly that value, which is why the three-state cell
+  machinery had no integration coverage for the project's whole life — and why a
+  dedup bug that wrote NULL over TOASTed columns survived. Fixtures must use
+  incompressible filler (hex digest soup — `tests/integration/run_cdc_rig.sh` has
+  a `big_text()` helper), and the rig now asks `test_decoding` whether the
+  walsender really reports `unchanged-toast-datum` before trusting the phase.
+- **Per-PK dedup cannot just keep the last row.** An unchanged-TOAST cell means
+  "whatever the destination already holds", which is only true if nothing
+  collapsed away in the same apply group changed that column. `dedup_staged_rows`
+  therefore carries a per-cell source forward from superseded rows. Any future
+  dedup — the ClickHouse sink's per-PK collapse, MySQL's `binlog_row_image=MINIMAL`
+  — inherits this hazard.
+- **Positions of different kinds must never be compared, and a persisted position must
+  carry its kind.** A MySQL binlog ordinal written into the `pg_lsn` watermark column read
+  back as `0/5FA` and satisfied the sink's replay guard for every real ordinal below it:
+  `frames=14217 rows_applied=0`, exit 0, no error anywhere. `Position::as_lsn()` still
+  answers `Lsn{0}` for a foreign kind, so anything that calls it must already know the kind
+  is `pg_lsn` — the S3 and ClickHouse sinks refuse a non-Postgres source by name rather
+  than rely on that.
+- **A MySQL position is an ordinal *plus* a GTID set, and the ordinal must pack the binlog
+  file sequence.** `BinlogStream::position()` is a within-file byte offset; on its own,
+  offset 100 in a new file sorts below offset 5000 in the old one and the replay guard
+  discards live rows. Use `ordinal()` (`file_sequence << 40 | offset`). Any rig meant to
+  exercise this needs `max_binlog_size=4096` — the default 1 GiB never rotates.
+- **The binlog is server-wide, so an empty `tables.include` would mean the whole server.**
+  Harmless for Postgres, where the publication constrains it. For MySQL it selects
+  `mysql.time_zone` and dies on an ENUM disguised as a STRING. Config validation requires
+  the list, and `MySqlSource::selected` never selects a system schema whatever the patterns
+  say.
+- **Every MySQL commit boundary must record its GTID, including ones that stage no rows.**
+  A Query event that is not BEGIN/COMMIT is an implicit commit (all DDL), so skipping it
+  leaks its GTID into the next transaction's record and leaves holes in the applied set —
+  and MySQL resends everything in a hole on *every* restart. With most tables unselected,
+  that is the bulk of the binlog.
+- **`gtid_purged ⊆ applied` is the resume condition, and the plausible opposite is wrong.**
+  The server must send everything in `executed - applied`; if any of that is purged it is
+  gone and MySQL refuses the dump. Whether transactions we *already hold* were since purged
+  is irrelevant. Cross-check any change here against the server's own
+  `GTID_SUBSET(gtid_purged, applied)` — the purge rig does, in both states.
+- **Two MySQL dump connections cannot share a `server_id`.** The server evicts the older one
+  the instant a second claims the same id, and the victim dies with error 1236 naming
+  `server_uuid/server_id`. A resync's catch-up therefore uses the configured id with its high
+  bit flipped — reserve both values — and two concurrent `run` invocations against one source
+  will fight. Postgres has no equivalent because slot names distinguish the streams.
+- **MySQL `TIME` is a signed duration, not a time of day.** −838:59:59 to 838:59:59, so it
+  maps to `interval`; Postgres `time` rejects both the sign and anything past 24 hours.
+- **`information_schema` reports `NUMERIC_SCALE` as NULL for temporal columns.** The
+  fractional-second precision is in `DATETIME_PRECISION`. Reading it from `scale` silently
+  gives 0, and the snapshot then copies every `DATETIME(3)` as whole seconds while CDC
+  renders it correctly — the two halves of the pipeline disagreeing about the same row. The
+  snapshot rig catches it only because it rewrites every row over CDC afterwards.
+- **A catalog-assigned location is not known until the catalog says so.** `RestCatalog` creates a
+  table and the *catalog* decides where it lives, so `table_location()` is empty until a re-read.
+  Composing a path from an empty location produced data files recorded as `/data/x.parquet` —
+  written to the right place, referenced from nowhere, and only reported when a reader tried to
+  open one. The filesystem catalog derives its location from the bucket and never had the problem,
+  which is why only the REST path broke.
+- **Iceberg is the only object-store sink that accepts a non-Postgres source.** S3 and ClickHouse
+  refuse by name because their keys and progress records are Postgres-LSN-shaped; the Iceberg sink
+  keeps the watermark's kind in the snapshot summary and compares on `ordinal()`, so MySQL works
+  and is rig-verified.
+- **The static binary's documented size is Release + stripped.** 9.4 MB now. A default (no
+  `CMAKE_BUILD_TYPE`) static build is 78.9 MB and Release-unstripped is 26.5 MB — measuring either
+  of those against the < 50 MB target reads as a catastrophic regression that is not there.
+- **`key_indices()` returns by value, so `begin()`/`end()` on two calls are different
+  containers.** Building a vector from that pair is undefined behaviour and aborts. Bind it to
+  a local first. Several accessors on `RelationInfo` compute rather than return references —
+  check before taking iterators.
+- **A sink that bills per statement cannot take the default idle-watermark interval.**
+  On-demand BigQuery charges ~10 MB minimum per query, so the pipeline's ~10s idle advance is
+  ~86k billed queries a day on an idle pipeline. `ISink::idle_watermark_interval()` exists for
+  this and defaults to 10s; lengthening it is a cost decision, never a licence to report
+  success without persisting.
+- **`information_schema.TABLES.TABLE_ROWS` is not a foundation.** It is an InnoDB sampling
+  estimate and reads 0 or a fraction of the truth on a freshly loaded table. Two different
+  uses of it in snapshot chunking both degenerated to one giant partition. Chunk from the
+  key span, which is exact: a unique key means a range of width W holds at most W rows, so
+  a step of `rows_per_partition` is a hard bound needing no statistics at all.
+- **Grep build output for `warning:` as well as `error:`.** `-Wall -Wextra` is on, and a switch
+  missing an enum case, a stored-but-never-read member, or a sign-compare are all reported — but a
+  filter of `grep -E "error"` throws them away. An unused private field in particular is worth
+  reading as a question: `mysql::Conn::cls_` was assigned from `login()`'s parameter and never used,
+  which meant the query path hard-coded `sink_apply` and a MySQL **source** refusing a SELECT exited
+  17, telling a script the destination had rejected a batch. An `ErrorClass` value IS the exit code.
+- **Provoking the error you mean to test is most of the work.** Revoking SELECT to force a MySQL
+  query error instead fails on `FLUSH TABLES WITH READ LOCK`, which the snapshot wraps with its own
+  class — so the assertion passed with the bug still in. `snapshot --no-lock`, plus INSERT granted so
+  the table stays visible in `information_schema`, reaches the actual query path. And restore only
+  what you revoked: taking INSERT back afterwards broke every later phase of the rig.
+- **Iceberg's manifest-entry status is `0 = EXISTING, 1 = ADDED, 2 = DELETED`.** The order is not
+  the intuitive one, and guessing 0 = DELETED inverted the whole copy-on-write path: the files a
+  commit removed stayed live, the files it kept vanished. It hid well because the manifest's own row
+  counts were computed from the same wrong constants and therefore agreed, and the rig's check was
+  written from the same assumption. Only comparing the table against the source caught it. There is
+  now an `EntryStatus` enum and no literal anywhere; the rig asserts on pyiceberg's status **names**.
+- **A negative control is worthless when the test names the constant symbolically.** Flipping the
+  `EntryStatus` values flips the code and its unit tests together, so they stay self-consistent and
+  pass. Only the rig — comparing against pyiceberg's own enum and against Postgres — fails. When a
+  control comes back "nothing failed", ask whether the test and the code share the mistake before
+  concluding the coverage is missing.
+- **Changing a written Avro record's field list breaks every file already written.** `AvroReader`'s
+  check is order- and count-sensitive on purpose, so adding the two bound maps to `data_file` did not
+  make old manifests lose their bounds — it made them fail to parse. And the Iceberg sink reads
+  manifests on every apply in every mode, so an in-flight table would have died with a decode error.
+  Decide which shape a file is from **its own declared schema**, not by trying one and catching the
+  error: an error string is not a contract.
+- **Parquet carries two annotation systems and a file may have only one.** pyarrow writes a
+  timezone-naive `timestamp('us')` with the modern `LogicalType` and **no legacy
+  `ConvertedType`**, so a reader that consults only the legacy one calls the column a bare INT64
+  and renders `1785258123456789` — a plausible number, on a file every other tool reads correctly.
+  Read both, treat `LogicalType` as authoritative (v2 does), and apply the by-name refusals to
+  both. Corollary for the refusals: MILLIS/NANOS timestamps, unsigned integers and dictionary
+  encoding must be refused rather than approximated, because each decodes into a plausible value
+  — nanos-as-micros is a date in 1970, `UINT_64` as signed is a large negative.
+- **A negative control that changes only names proves nothing in a positional format.** Swapping
+  two adjacent same-type fields in an Avro or Parquet field list leaves the bytes read in the same
+  order, so the "broken" build passes and the control reads as a coverage gap that is not one. The
+  control has to change which bytes are read: swap the positional constants, not the labels. The
+  same trap in reverse: a manifest whose data- and file-sequence numbers are equal cannot tell you
+  whether the reader took the right one, so the fixture has to make them differ.
+- **Checking that a field name appears somewhere in a schema is not a check.** `AvroReader` did
+  exactly that, and every manifest Spark writes declares the optional statistics fields ours omits
+  — so such a file passed and then decoded positionally, reading `record_count` out of
+  `column_sizes`. The guard has to be order- and count-sensitive, and the field-name walk has to
+  be depth-aware, because `manifest_entry.data_file` is a nested record with its own `name` and
+  `fields` keys.
+- **A silently regenerated stub build directory makes every test result a lie.** A concurrent
+  `cmake` in the shared checkout left `build/Makefile` at 4 KB with no targets; `cmake --build`
+  then exited 0, printed nothing, and every subsequent run tested a stale binary — including test
+  counts that stayed suspiciously constant while tests were being added. If the test count does
+  not move after adding a test, check `ls -la build/Makefile` and the binary's mtime before
+  debugging the test.
 - **pgoutput's empty-transaction behaviour is version-dependent.** PG13/14 send
   Begin/Commit for a transaction with nothing published in it; PG15 started
   skipping them (and sends a keepalive instead). Anything that reasons about "the

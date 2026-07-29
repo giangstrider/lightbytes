@@ -27,6 +27,12 @@ jobs:
           ${{ runner.os == 'macOS' && '-DPostgreSQL_ROOT=$(brew --prefix libpq)' || '' }}
       - name: Build
         run: cmake --build build -j
+      # The differential checks — pyarrow reading our Parquet back, pyjwt
+      # verifying our JWT — skip themselves when this venv is absent, so without
+      # it CI silently runs neither. They are the tests that hold the encoders to
+      # an independent implementation rather than to our own expectations.
+      - name: Verification venv
+        run: python3 -m venv /tmp/lbverify && /tmp/lbverify/bin/pip install -q pyarrow pyjwt cryptography
       - name: Test
         run: ctest --test-dir build --output-on-failure
       - name: Smoke-test CLI
@@ -70,6 +76,35 @@ jobs:
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_resync_rig.sh ./build/lightbytes
       - name: Invalidation rig — recover from a lost slot (postgres:${{ matrix.pg }})
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_invalidation_rig.sh ./build/lightbytes
+      # Needs real history to check out the previous revision from, so it cannot
+      # run on the default shallow clone.
+      - name: Fetch history for the upgrade rig
+        run: git fetch --unshallow || true
+      - name: Upgrade rig — migrate a previous revision's metadata in place (postgres:${{ matrix.pg }})
+        run: PG_VERSION=${{ matrix.pg }} tests/integration/run_upgrade_rig.sh ./build/lightbytes origin/main
+      # The object-store sink does not vary with the Postgres version, so once is
+      # enough — and it costs a MinIO container plus a pyarrow install.
+      - name: S3 rig — publish a journal to MinIO and reconstruct it (postgres:17 only)
+        if: matrix.pg == 17
+        run: tests/integration/run_s3_rig.sh ./build/lightbytes
+      - name: ClickHouse rig — verify before and after OPTIMIZE FINAL (postgres:17 only)
+        if: matrix.pg == 17
+        run: tests/integration/run_clickhouse_rig.sh ./build/lightbytes
+      # The MySQL source is independent of the destination's Postgres version, so these
+      # run once. The matrix that would matter for them is the MySQL version, and 8.0 is
+      # the documented floor (binlog_row_metadata, hence column names in row events).
+      - name: MySQL CDC rig — 150+ binlog rotations, unselected traffic, 5 hard kills
+        if: matrix.pg == 17
+        run: tests/integration/run_mysql_cdc_rig.sh ./build/lightbytes
+      - name: MySQL snapshot rig — both lock modes, keyset chunking, interrupted resume
+        if: matrix.pg == 17
+        run: tests/integration/run_mysql_snapshot_rig.sh ./build/lightbytes
+      - name: MySQL purge rig — check/status/doctor, cross-checked against GTID_SUBSET
+        if: matrix.pg == 17
+        run: tests/integration/run_mysql_purge_rig.sh ./build/lightbytes
+      - name: MySQL resync rig — live swap, concurrency guard, both lock modes
+        if: matrix.pg == 17
+        run: tests/integration/run_mysql_resync_rig.sh ./build/lightbytes
 
   sanitize:
     strategy:
@@ -130,8 +165,10 @@ jobs:
           cmake -B build -DCMAKE_BUILD_TYPE=Debug
           -DCMAKE_CXX_COMPILER=clang++-19
           -DLB_FUZZ=ON -DLB_BUILD_TESTS=OFF
-      - name: Build fuzz target
-        run: cmake --build build -j --target fuzz_pgoutput
+      - name: Build fuzz targets
+        run: >
+          cmake --build build -j --target fuzz_pgoutput fuzz_json fuzz_mysql_packet
+          fuzz_avro fuzz_parquet
       - name: Fuzz the pgoutput parser
         # The dictionary matters more than the run length here: every frame is
         # dispatched on its first byte, so without the message tags the budget
@@ -139,6 +176,29 @@ jobs:
         run: >
           ./build/fuzz_pgoutput -max_total_time=120 -max_len=8192
           -dict=fuzz/pgoutput.dict -print_final_stats=1
+      - name: Fuzz the JSON parser
+        # Reads progress objects out of a bucket and responses off the network, so
+        # the same rule applies: never crash, never over-read, never recurse away.
+        run: >
+          ./build/fuzz_json -max_total_time=60 -max_len=4096
+          -dict=fuzz/json.dict -print_final_stats=1
+      - name: Fuzz the MySQL protocol parsers
+        # Parsed before authentication completes, so the peer is untrusted.
+        run: >
+          ./build/fuzz_mysql_packet -max_total_time=60 -max_len=2048
+          -print_final_stats=1
+      - name: Fuzz the Avro reader
+        # Manifests and manifest lists come out of an object store, and an Iceberg table can be
+        # written by another engine — so these bytes are no more trusted than a network peer's.
+        run: >
+          ./build/fuzz_avro -max_total_time=60 -max_len=4096 -print_final_stats=1
+      - name: Fuzz the Parquet reader
+        # A Parquet footer is a length-prefixed Thrift document at the END of the file: the reader
+        # takes a length out of unvalidated bytes and seeks backwards by it. The dictionary carries
+        # the magic so the budget is not spent failing at offset 0.
+        run: >
+          ./build/fuzz_parquet -max_total_time=120 -max_len=8192
+          -dict=fuzz/parquet.dict -print_final_stats=1
       - name: Keep the reproducer if it found something
         if: failure()
         uses: actions/upload-artifact@v4
@@ -172,11 +232,26 @@ jobs:
             ./build-static/lightbytes_tests
             strip build-static/lightbytes
           '
-      - name: Verify it really is static
+      - name: Verify it really is static, and inside the size budget
         run: |
           file build-static/lightbytes
           (ldd build-static/lightbytes && exit 1) || echo "statically linked"
           ls -l build-static/lightbytes
+          # The size is a design constraint (DESIGN §13: a single binary under 50 MB), so it is
+          # asserted rather than printed. It was 6.0 MB before the connector work and is 9.4 MB
+          # after two sources, five sinks, Avro and Iceberg — the budget exists so the next
+          # dependency that doubles it fails here instead of being noticed in a log.
+          #
+          # Measured on the STRIPPED Release binary. An unstripped Release build is ~26 MB and a
+          # default-build one ~79 MB; comparing either against the budget is alarming for no
+          # reason.
+          size_bytes=$(stat -c %s build-static/lightbytes)
+          size_mb=$((size_bytes / 1048576))
+          echo "static binary: ${size_mb} MB (budget 50 MB)"
+          if [ "${size_mb}" -gt 50 ]; then
+            echo "::error::the static binary is ${size_mb} MB, over the 50 MB design budget"
+            exit 1
+          fi
           ./build-static/lightbytes version
           ./build-static/lightbytes check --offline --config config/lightbytes.example.toml
       - name: Rigs against the shipping artifact (postgres:17)
@@ -188,3 +263,6 @@ jobs:
           PG_VERSION=17 RESTARTS=3 tests/integration/run_cdc_rig.sh ./build-static/lightbytes
           PG_VERSION=17 tests/integration/run_heartbeat_rig.sh ./build-static/lightbytes
           PG_VERSION=17 tests/integration/run_invalidation_rig.sh ./build-static/lightbytes
+          # One MySQL rig against the static binary too: it links OpenSSL statically for
+          # the TLS handshake, which is the part most likely to break under musl.
+          tests/integration/run_mysql_purge_rig.sh ./build-static/lightbytes

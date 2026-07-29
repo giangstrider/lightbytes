@@ -1,5 +1,12 @@
 #include "lb/sink/snowflake.hpp"
 
+#include <cstdlib>
+
+#include "lb/format/json.hpp"
+
+#include "lb/format/json.hpp"
+#include "lb/sink/journal.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -38,29 +45,6 @@ std::string hex16(std::uint64_t v) {
 }
 
 // Minimal JSON string escaping for SQL API request bodies.
-std::string json_escape(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 16);
-  for (const char c : s) {
-    switch (c) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (static_cast<unsigned char>(c) < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-          out += buf;
-        } else {
-          out.push_back(c);
-        }
-    }
-  }
-  return out;
-}
-
 // The metadata columns every journal row carries. _lb_lsn and _lb_txn_seq
 // together are the total order the MERGE dedupes on; _lb_unchanged marks
 // TOAST columns the source did not resend.
@@ -160,46 +144,6 @@ std::string merge_sql(const RelationInfo& rel, const SnowflakeConfig& cfg) {
   return sql;
 }
 
-std::string encode_batch_parquet(const RelationInfo& rel,
-                                 const std::vector<const ColumnBatch*>& batches) {
-  std::vector<std::string> names;
-  names.reserve(rel.columns.size() + 5);
-  for (const auto& col : rel.columns) names.push_back(upper(col.name));
-  names.insert(names.end(), {"_LB_OP", "_LB_LSN", "_LB_TXN_SEQ", "_LB_BATCH_ID",
-                             "_LB_UNCHANGED"});
-
-  format::ParquetWriter writer(std::move(names),
-                               format::ParquetWriter::Compression::zstd);
-
-  for (const auto* batch : batches) {
-    for (std::size_t row = 0; row < batch->rows(); ++row) {
-      // Values must outlive append_row, hence the per-row storage.
-      std::vector<std::string> storage(rel.columns.size() + 5);
-      std::vector<const std::string*> values(rel.columns.size() + 5, nullptr);
-
-      std::string mask;
-      for (std::size_t c = 0; c < rel.columns.size(); ++c) {
-        const auto state = batch->state_at(row, c);
-        mask.push_back(state == CellState::unchanged_toast ? '1' : '0');
-        if (state == CellState::value) {
-          storage[c] = std::string(batch->value_at(row, c));
-          values[c] = &storage[c];
-        }
-        // NULL and unchanged-TOAST both write NULL; the mask distinguishes them.
-      }
-      const std::size_t base = rel.columns.size();
-      storage[base] = std::string(1, static_cast<char>(batch->op_at(row)));
-      storage[base + 1] = std::to_string(batch->lsn_at(row).value);
-      storage[base + 2] = std::to_string(batch->txn_seq_at(row));
-      storage[base + 3] = std::to_string(batch->batch_id());
-      storage[base + 4] = mask;
-      for (std::size_t i = base; i < storage.size(); ++i) values[i] = &storage[i];
-
-      writer.append_row(values);
-    }
-  }
-  return writer.finish();
-}
 
 // ---------------------------------------------------------------------------
 // Everything below talks to Snowflake/S3 and is UNVERIFIED (see the header).
@@ -232,11 +176,11 @@ std::expected<std::string, Error> SnowflakeSink::execute_sql(const std::string& 
                  "Accept: application/json",
                  "Authorization: Bearer " + *token,
                  "X-Snowflake-Authorization-Token-Type: KEYPAIR_JWT"};
-  req.body = "{\"statement\":\"" + json_escape(statement) + "\"" +
-             ",\"database\":\"" + json_escape(cfg_.database) + "\"" +
-             ",\"schema\":\"" + json_escape(cfg_.schema) + "\"" +
+  req.body = "{\"statement\":\"" + format::escape(statement) + "\"" +
+             ",\"database\":\"" + format::escape(cfg_.database) + "\"" +
+             ",\"schema\":\"" + format::escape(cfg_.schema) + "\"" +
              (cfg_.warehouse.empty() ? ""
-                                     : ",\"warehouse\":\"" + json_escape(cfg_.warehouse) + "\"") +
+                                     : ",\"warehouse\":\"" + format::escape(cfg_.warehouse) + "\"") +
              ",\"timeout\":300}";
 
   auto response = http_.send(req, ErrorClass::sink_connectivity);
@@ -312,34 +256,56 @@ std::expected<void, Error> SnowflakeSink::ensure_metadata() {
   return {};
 }
 
-std::expected<Lsn, Error> SnowflakeSink::read_watermark() {
+std::expected<Position, Error> SnowflakeSink::read_watermark() {
   auto r = execute_sql("SELECT MAX(LAST_APPLIED_COMMIT_LSN) FROM " +
                        qualified(cfg_, "LIGHTBYTES_APPLY_PROGRESS") +
                        " WHERE PIPELINE_ID = '" + pipeline_id_ + "'");
   if (!r) return std::unexpected(r.error());
-  // Response parsing is part of what remains unverified; treat an
-  // unparseable answer as "start from the beginning" rather than guessing.
-  const auto pos = r->find("\"rowType\"");
-  (void)pos;
+  // The response is parsed here rather than guessed at — the anti-pattern this sink used to
+  // embody was returning its own in-memory value and calling that a read, which means a
+  // restart would resume from zero and replay everything as duplicates.
+  auto doc = format::parse(*r);
+  if (!doc) {
+    return std::unexpected(Error{ErrorClass::sink_connectivity,
+                                 "Snowflake's watermark response is not valid JSON: " +
+                                     doc.error().message});
+  }
+  const auto* cell = doc->at("data.0.0");
+  if (cell == nullptr || cell->is_null()) {
+    watermark_ = Position();
+    return watermark_;
+  }
+  const auto text = cell->as_string();
+  if (!text || text->empty()) {
+    watermark_ = Position();
+    return watermark_;
+  }
+  // Stored as NUMBER(38,0), so it comes back as digits rather than pg_lsn text.
+  watermark_ = Position::pg(Lsn{std::strtoull(std::string(*text).c_str(), nullptr, 10)});
   return watermark_;
 }
 
-std::expected<std::size_t, Error> SnowflakeSink::apply(const std::vector<BatchPtr>& batches) {
+std::expected<ApplyStats, Error> SnowflakeSink::apply(const std::vector<BatchPtr>& batches) {
+  ApplyStats stats;
+  stats.watermark = watermark_;
   std::map<std::uint32_t, std::vector<const ColumnBatch*>> by_relation;
   for (const auto& b : batches) {
-    if (b->empty() || b->last_lsn().value <= watermark_.value) continue;
+    if (b->empty()) continue;
+    // Compared on the ordinal, never on a raw Lsn: this sink's watermark is a Position now,
+    // and a foreign kind must not silently read as a WAL position.
+    if (!watermark_.unset() && b->last_lsn().value <= watermark_.ordinal()) continue;
     by_relation[b->relation().oid].push_back(b.get());
+    stats.rows_in += b->rows();
   }
-  if (by_relation.empty()) return 0;
+  if (by_relation.empty()) return stats;
 
-  std::size_t files = 0;
-  Lsn new_watermark = watermark_;
+  Lsn new_watermark{watermark_.unset() ? 0 : watermark_.ordinal()};
 
   for (const auto& [oid, group] : by_relation) {
     const RelationInfo& rel = group.front()->relation();
     if (auto r = execute_sql(journal_ddl(rel, cfg_)); !r) return std::unexpected(r.error());
 
-    const std::string body = encode_batch_parquet(rel, group);
+    const std::string body = journal_parquet(rel, group, NameCase::upper_case);
     const std::string name = stage_file_name(rel, group.front()->first_lsn(),
                                              group.back()->last_lsn(),
                                              group.front()->batch_id());
@@ -347,8 +313,9 @@ std::expected<std::size_t, Error> SnowflakeSink::apply(const std::vector<BatchPt
     if (auto r = execute_sql(copy_into_sql(rel, cfg_, name)); !r) {
       return std::unexpected(r.error());
     }
-    ++files;
+    ++stats.batches;
     for (const auto* b : group) {
+      stats.rows_applied += b->rows();
       if (b->last_lsn().value > new_watermark.value) new_watermark = b->last_lsn();
     }
     if (std::find(touched_relations_.begin(), touched_relations_.end(), oid) ==
@@ -363,8 +330,35 @@ std::expected<std::size_t, Error> SnowflakeSink::apply(const std::vector<BatchPt
       !r) {
     return std::unexpected(r.error());
   }
-  watermark_ = new_watermark;
-  return files;
+  watermark_ = Position::pg(new_watermark);
+  stats.watermark = watermark_;
+  return stats;
+}
+
+std::expected<void, Error> SnowflakeSink::advance_watermark(const Position& pos) {
+  if (pos.unset()) return {};
+  if (!watermark_.unset() && pos.ordinal() <= watermark_.ordinal()) return {};
+  if (auto r = execute_sql("INSERT INTO " + qualified(cfg_, "LIGHTBYTES_APPLY_PROGRESS") +
+                           " SELECT '" + pipeline_id_ + "', " +
+                           std::to_string(pos.ordinal()) + ", CURRENT_TIMESTAMP()");
+      !r) {
+    return std::unexpected(r.error());
+  }
+  watermark_ = pos;
+  return {};
+}
+
+std::expected<void, Error> SnowflakeSink::ensure_target_table(const RelationInfo& rel) {
+  // The journal table IS this sink's landing table; the final table is produced by
+  // `normalize()`. Creating it here keeps the ISink contract honest without pretending the
+  // MERGE has run.
+  if (auto r = execute_sql(journal_ddl(rel, cfg_)); !r) return std::unexpected(r.error());
+  return {};
+}
+
+std::string SnowflakeSink::describe() const {
+  return "Snowflake " + cfg_.account + " " + cfg_.database + "." + cfg_.schema +
+         " (EXPERIMENTAL: never run against a live account)";
 }
 
 std::expected<void, Error> SnowflakeSink::normalize() {

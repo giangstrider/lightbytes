@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "lb/pgoutput/frame.hpp"
+#include "lb/source/pg_types.hpp"
 
 namespace lb::pgoutput {
 
@@ -150,7 +151,7 @@ std::expected<Msg, Error> parse_origin(Reader& r) {
 
 std::expected<Msg, Error> parse_relation(Reader& r) {
   RelationMsg m;
-  m.rel_oid = r.u32();
+  m.rel_id = r.u32();
   m.ns = std::string(r.cstr());
   m.name = std::string(r.cstr());
   m.replident = static_cast<char>(r.u8());
@@ -161,8 +162,12 @@ std::expected<Msg, Error> parse_relation(Reader& r) {
     RelationColumn col;
     col.is_key = (r.u8() & 0x01) != 0;
     col.name = std::string(r.cstr());
-    col.type_oid = r.u32();
-    col.typmod = r.i32();
+    col.source_type_id = r.u32();
+    col.source_type_mod = r.i32();
+    // Classified here because the source is what knows its own type system; the
+    // relation cache and the sinks stay free of Postgres vocabulary. Relation
+    // messages arrive once per relation per schema change, so the cost is noise.
+    col.logical = source::logical_type_from_pg(col.source_type_id, col.source_type_mod);
     if (!r.ok()) return malformed("Relation column");
     m.columns.push_back(std::move(col));
   }

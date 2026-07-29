@@ -35,7 +35,7 @@ std::string human_bytes(std::uint64_t bytes) {
 std::expected<PipelineStatus, Error> read_status(const Config& cfg) {
   PipelineStatus st;
 
-  auto src = pg::Conn::connect(cfg.source.dsn, ErrorClass::source_connectivity);
+  auto src = pg::Conn::connect(cfg.pg_source().dsn, ErrorClass::source_connectivity);
   if (!src) return std::unexpected(src.error());
 
   // The invalidation-reason column differs by version and asking the wrong one
@@ -49,7 +49,7 @@ std::expected<PipelineStatus, Error> read_status(const Config& cfg) {
       invalidation_reason_expr(src->server_version_num()) +
       " FROM pg_replication_slots WHERE slot_name = $1";
 
-  auto slot = src->query(slot_sql, {cfg.source.slot});
+  auto slot = src->query(slot_sql, {cfg.pg_source().slot});
   if (!slot) return std::unexpected(slot.error());
   if (slot->rows() > 0) {
     st.slot_exists = true;
@@ -73,7 +73,7 @@ std::expected<PipelineStatus, Error> read_status(const Config& cfg) {
 
   if (auto tables = src->query_value(
           "SELECT count(*)::text FROM pg_publication_tables WHERE pubname = $1",
-          {cfg.source.publication});
+          {cfg.pg_source().publication});
       tables) {
     st.published_tables = static_cast<std::size_t>(std::stoul(*tables));
   }
@@ -85,13 +85,13 @@ std::expected<PipelineStatus, Error> read_status(const Config& cfg) {
       if (auto wm = dst->query(
               "SELECT last_applied_commit_lsn::text FROM lightbytes.apply_progress "
               "WHERE pipeline_id = $1",
-              {cfg.source.slot});
+              {cfg.pipeline_id()});
           wm && wm->rows() > 0) {
         st.sink_watermark = Lsn::parse(std::string(wm->get(0, 0))).value_or(Lsn{});
       }
       if (auto parts = dst->query(
               "SELECT count(*)::text FROM lightbytes.snapshot_progress WHERE pipeline_id = $1",
-              {cfg.source.slot});
+              {cfg.pipeline_id()});
           parts && parts->rows() > 0) {
         st.snapshot_partitions_done = std::stoull(std::string(parts->get(0, 0)));
       }
@@ -106,7 +106,63 @@ std::expected<PipelineStatus, Error> read_status(const Config& cfg) {
   return st;
 }
 
+namespace {
+
+// MySQL's failure modes are not the Postgres ones with different words. A slot pins WAL
+// until we acknowledge, so the Postgres risk is filling the SOURCE's disk and every
+// finding above is about retention we caused. A binlog expires on the server's own
+// schedule whatever we do, so the risk is the opposite: falling behind a clock we do not
+// control, with no warning state between "fine" and "the position is gone".
+std::vector<Finding> diagnose_mysql(const PipelineStatus& st) {
+  std::vector<Finding> out;
+
+  if (!st.slot_exists) {
+    out.push_back({Severity::critical, "the recorded position is no longer in the binlog",
+                   st.invalidation_reason.empty()
+                       ? "The destination's watermark names transactions the source has "
+                         "already purged."
+                       : st.invalidation_reason,
+                   "This is not recoverable by waiting: the transactions are gone. Run "
+                   "`lightbytes snapshot` for a fresh load. To prevent recurrence, raise "
+                   "binlog_expire_logs_seconds or keep the pipeline running."});
+  }
+  if (st.lag_bytes >= kLagCritBytes) {
+    out.push_back({Severity::critical, "destination is far behind",
+                   human_bytes(st.lag_bytes) + " of binlog has not reached the destination.",
+                   "Check that `lightbytes run` is alive. Unlike a replication slot, nothing "
+                   "holds the binlog open for us — if the lag exceeds retention the position "
+                   "is purged and the tables need a fresh snapshot."});
+  } else if (st.lag_bytes >= kLagWarnBytes) {
+    out.push_back({Severity::warning, "destination is behind",
+                   human_bytes(st.lag_bytes) + " of lag.",
+                   "Expected during catch-up. Compare it against the source's binlog "
+                   "retention: that, not the lag itself, is the deadline."});
+  }
+  if (!st.sink_reachable) {
+    out.push_back({Severity::critical, "destination is unreachable",
+                   "Could not connect to the configured sink.",
+                   "Check the [sink.*] configuration and network reachability."});
+  }
+  if (st.published_tables == 0) {
+    out.push_back({Severity::warning, "no source tables matched the selection",
+                   "The binlog is server-wide and filtering is client-side, so an include "
+                   "pattern matching nothing silently replicates nothing.",
+                   "Check [tables] include against the source's actual schema names."});
+  }
+  if (out.empty()) {
+    out.push_back({Severity::info, "pipeline is healthy",
+                   "Position still within the binlog, destination reachable, lag within "
+                   "thresholds.",
+                   ""});
+  }
+  return out;
+}
+
+}  // namespace
+
 std::vector<Finding> diagnose(const PipelineStatus& st) {
+  if (st.source == SourceKind::mysql) return diagnose_mysql(st);
+
   std::vector<Finding> out;
 
   if (!st.slot_exists) {

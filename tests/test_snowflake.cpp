@@ -1,5 +1,7 @@
 #include "lb/sink/snowflake.hpp"
 
+#include "lb/sink/journal.hpp"
+
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -15,9 +17,9 @@ lb::RelationInfo users_relation() {
   r.ns = "public";
   r.name = "users";
   r.epoch = 1;
-  r.columns.push_back({.name = "id", .type_oid = 20, .typmod = -1, .is_key = true});
-  r.columns.push_back({.name = "email", .type_oid = 25, .typmod = -1, .is_key = false});
-  r.columns.push_back({.name = "bio", .type_oid = 25, .typmod = -1, .is_key = false});
+  r.columns.push_back({.name = "id", .source_type_id = 20, .source_type_mod = -1, .is_key = true});
+  r.columns.push_back({.name = "email", .source_type_id = 25, .source_type_mod = -1, .is_key = false});
+  r.columns.push_back({.name = "bio", .source_type_id = 25, .source_type_mod = -1, .is_key = false});
   return r;
 }
 
@@ -92,17 +94,17 @@ LB_TEST(snowflake_parquet_encoding_includes_metadata_and_mask) {
   lb::ColumnBatch batch(rel, /*batch_id=*/42);
   const std::string id = "1", email = "a@x.io", bio = "long";
   const auto text = [](const std::string& s) {
-    return lb::pgoutput::Cell{
-        .kind = lb::pgoutput::CellKind::text,
+    return lb::Cell{
+        .kind = lb::CellKind::text,
         .data = std::span<const std::byte>(
             reinterpret_cast<const std::byte*>(s.data()), s.size())};
   };
   batch.append(lb::Op::insert, lb::Lsn{0x500}, 1, 0, {text(id), text(email), text(bio)});
   batch.append(lb::Op::update, lb::Lsn{0x501}, 1, 1,
                {text(id), text(email),
-                {.kind = lb::pgoutput::CellKind::unchanged_toast, .data = {}}});
+                {.kind = lb::CellKind::unchanged_toast, .data = {}}});
 
-  const auto bytes = lb::sink::encode_batch_parquet(rel, {&batch});
+  const auto bytes = lb::sink::journal_parquet(rel, {&batch}, lb::sink::NameCase::upper_case);
   LB_CHECK(bytes.size() > 12);
   LB_CHECK(bytes.compare(0, 4, "PAR1") == 0);
   LB_CHECK(bytes.compare(bytes.size() - 4, 4, "PAR1") == 0);

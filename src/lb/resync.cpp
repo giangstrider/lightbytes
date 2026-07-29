@@ -1,6 +1,8 @@
 #include "lb/resync.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <memory>
 #include <atomic>
 #include <cstdio>
 #include <mutex>
@@ -10,23 +12,16 @@
 #include "lb/pg/conn.hpp"
 #include "lb/pg/replication.hpp"
 #include "lb/pipeline.hpp"
+#include "lb/position.hpp"
+#include "lb/sink/postgres.hpp"
 #include "lb/snapshot.hpp"
+#include "lb/source/ops.hpp"
 
 namespace lb {
 
 namespace {
 
 constexpr std::uint32_t kMaxBlock = 0xFFFFFFFFu;
-
-std::string quote_ident(std::string_view name) {
-  std::string out = "\"";
-  for (const char c : name) {
-    out.push_back(c);
-    if (c == '"') out.push_back('"');
-  }
-  out.push_back('"');
-  return out;
-}
 
 std::string quote_literal(std::string_view s) {
   std::string out = "'";
@@ -44,6 +39,17 @@ std::unexpected<Error> fail(ErrorClass cls, std::string msg) {
 
 }  // namespace
 
+// Public so the per-source shadow builders spell a name the same way the swap does.
+std::string quote_ident(std::string_view name) {
+  std::string out = "\"";
+  for (const char c : name) {
+    out.push_back(c);
+    if (c == '"') out.push_back('"');
+  }
+  out.push_back('"');
+  return out;
+}
+
 std::string resync_slot_name(const std::string& pipeline_slot) {
   static constexpr std::string_view kSuffix = "_rs";
   std::string base = pipeline_slot;
@@ -51,22 +57,54 @@ std::string resync_slot_name(const std::string& pipeline_slot) {
   return base + std::string(kSuffix);
 }
 
-std::expected<ResyncStats, Error> run_resync(const Config& cfg, const ResyncOptions& opts,
-                                            const std::atomic<bool>& stop) {
-  ResyncStats stats;
-  if (!cfg.sink_postgres) {
-    return fail(ErrorClass::config, "resync currently targets [sink.postgres] only");
+
+// The Postgres source's half of a resync: the resync slot with its exported snapshot, the
+// shadow table built from the source catalog, and the CTID copy pinned to that snapshot.
+//
+// This is the code that used to live inline in `run_resync`, moved rather than rewritten.
+// The resync rig is the only thing that can tell a correct swap from a lucky one, and a
+// rewrite would have quietly changed what it was proving.
+class PostgresResyncShadow final : public ResyncShadow {
+ public:
+  PostgresResyncShadow(pg::ReplicationStream conn, std::string slot, std::string table)
+      : conn_(std::move(conn)), slot_(std::move(slot)), table_(std::move(table)) {}
+
+  // The slot pins WAL on the customer's primary from the moment it is created, so owning
+  // it here is what makes every error path safe: it cannot survive a failure.
+  ~PostgresResyncShadow() override {
+    if (!slot_.empty()) (void)conn_.drop_slot(slot_);
   }
+
+  Position consistent_point() const override { return point_; }
+  std::uint64_t rows_copied() const override { return rows_; }
+  std::string capture_name() const override { return slot_; }
+  std::string shadow_table() const override { return table_; }
+  void release_snapshot() override {
+    // Any command on the creating connection ends the transaction holding the exported
+    // snapshot, releasing the xmin it pinned on the source. The catch-up rounds can take a
+    // while and there is no reason to block vacuum for them.
+    if (!slot_.empty()) (void)conn_.identify_system();
+  }
+
+  void set_point(Position p) { point_ = std::move(p); }
+  void add_rows(std::uint64_t n) { rows_ += n; }
+
+ private:
+  pg::ReplicationStream conn_;
+  std::string slot_;
+  std::string table_;
+  Position point_;
+  std::uint64_t rows_ = 0;
+};
+
+std::expected<std::unique_ptr<ResyncShadow>, Error> build_postgres_shadow(
+    const Config& cfg, const ResyncOptions& opts, const std::string& shadow_ns,
+    const std::atomic<bool>& stop) {
   const auto dot = opts.table.find('.');
-  if (dot == std::string::npos || dot == 0 || dot + 1 >= opts.table.size()) {
-    return fail(ErrorClass::config,
-                "--table must be schema-qualified, e.g. --table public.orders (got '" +
-                    opts.table + "')");
-  }
   const std::string schema = opts.table.substr(0, dot);
   const std::string table = opts.table.substr(dot + 1);
 
-  auto src_meta = pg::Conn::connect(cfg.source.dsn, ErrorClass::source_connectivity);
+  auto src_meta = pg::Conn::connect(cfg.pg_source().dsn, ErrorClass::source_connectivity);
   if (!src_meta) return std::unexpected(src_meta.error());
 
   // A table outside the publication would be swapped in correct and then drift
@@ -74,11 +112,11 @@ std::expected<ResyncStats, Error> run_resync(const Config& cfg, const ResyncOpti
   auto published = src_meta->query_value(
       "SELECT count(*)::text FROM pg_publication_tables "
       "WHERE pubname = $1 AND schemaname = $2 AND tablename = $3",
-      {cfg.source.publication, schema, table});
+      {cfg.pg_source().publication, schema, table});
   if (!published) return std::unexpected(published.error());
   if (*published == "0") {
     return fail(ErrorClass::config,
-                opts.table + " is not in publication '" + cfg.source.publication +
+                opts.table + " is not in publication '" + cfg.pg_source().publication +
                     "'; nothing would keep it current after the swap");
   }
 
@@ -95,12 +133,9 @@ std::expected<ResyncStats, Error> run_resync(const Config& cfg, const ResyncOpti
   const auto relpages = static_cast<std::uint32_t>(std::stoul(std::string(meta->get(0, 1))));
   const auto reltuples = static_cast<std::uint64_t>(std::stoll(std::string(meta->get(0, 2))));
 
-  const std::string shadow_ns = "lightbytes";
   const std::string shadow_table = "rs_" + source_oid;
   const std::string shadow = quote_ident(shadow_ns) + "." + quote_ident(shadow_table);
-  const std::string live = quote_ident(schema) + "." + quote_ident(table);
-  const std::string slot = resync_slot_name(cfg.source.slot);
-  const std::string progress_id = cfg.source.slot + ":resync:" + opts.table;
+  const std::string slot = resync_slot_name(cfg.pg_source().slot);
 
   // Partitions from relpages, never COUNT(*) — same heuristic as the snapshot.
   std::vector<Partition> partitions;
@@ -120,17 +155,20 @@ std::expected<ResyncStats, Error> run_resync(const Config& cfg, const ResyncOpti
   }
 
   if (opts.dry_run) {
-    std::printf("resync %s\n  shadow      %s\n  resync slot %s\n  progress id %s\n"
-                "  partitions  %zu (~%llu rows)\n  replaced    kept as lightbytes.rs_old_%s_<lsn>%s\n",
-                opts.table.c_str(), shadow.c_str(), slot.c_str(), progress_id.c_str(),
-                partitions.size(), static_cast<unsigned long long>(reltuples),
-                source_oid.c_str(), opts.drop_replaced ? " (dropped: --drop-replaced)" : "");
-    return stats;
+    std::printf("  resync slot %s\n  shadow      %s\n  partitions  %zu (~%llu rows)\n",
+                slot.c_str(), shadow.c_str(), partitions.size(),
+                static_cast<unsigned long long>(reltuples));
+    // No slot was created, so the empty capture name is what keeps the destructor from
+    // dropping one that belongs to a real resync running elsewhere.
+    auto probe = pg::ReplicationStream::connect(cfg.pg_source().dsn);
+    if (!probe) return std::unexpected(probe.error());
+    return std::unique_ptr<ResyncShadow>(
+        new PostgresResyncShadow(std::move(*probe), std::string(), shadow_table));
   }
 
   auto dst = pg::Conn::connect(cfg.sink_postgres->dsn, ErrorClass::sink_connectivity);
   if (!dst) return std::unexpected(dst.error());
-  if (auto r = dst->query("CREATE SCHEMA IF NOT EXISTS lightbytes"); !r) {
+  if (auto r = dst->query("CREATE SCHEMA IF NOT EXISTS " + quote_ident(shadow_ns)); !r) {
     return std::unexpected(r.error());
   }
 
@@ -139,7 +177,7 @@ std::expected<ResyncStats, Error> run_resync(const Config& cfg, const ResyncOpti
   // A leftover slot from an abandoned resync carries a stale consistent point,
   // so it goes. DROP_REPLICATION_SLOT fails while a slot is in use, which is
   // exactly the guard we want against two resyncs running at once.
-  auto slot_conn = pg::ReplicationStream::connect(cfg.source.dsn);
+  auto slot_conn = pg::ReplicationStream::connect(cfg.pg_source().dsn);
   if (!slot_conn) return std::unexpected(slot_conn.error());
   {
     auto existing = src_meta->query_value(
@@ -154,22 +192,16 @@ std::expected<ResyncStats, Error> run_resync(const Config& cfg, const ResyncOpti
   }
   auto created = slot_conn->ensure_slot(slot);
   if (!created) return std::unexpected(created.error());
-  stats.shadow_point = created->consistent_point;
 
-  // Whatever happens next, the slot must not outlive this call: it pins WAL on
-  // the source until it is gone.
-  struct SlotGuard {
-    pg::ReplicationStream* conn;
-    std::string name;
-    bool armed = true;
-    ~SlotGuard() {
-      if (armed && conn != nullptr) (void)conn->drop_slot(name);
-    }
-  } slot_guard{&*slot_conn, slot};
+  // Ownership of the slot passes here, and its destructor drops it. That is what makes
+  // every error path below safe: the slot pins WAL on the customer's primary from the
+  // moment it exists, so it must not survive a failure.
+  auto built = std::make_unique<PostgresResyncShadow>(std::move(*slot_conn), slot, shadow_table);
+  built->set_point(Position::pg(created->consistent_point));
 
   if (opts.verbose) {
     std::printf("resync slot '%s' at %s (snapshot %s)\n", slot.c_str(),
-                stats.shadow_point.to_string().c_str(), created->snapshot_name.c_str());
+                built->consistent_point().to_string().c_str(), created->snapshot_name.c_str());
   }
 
   // --- 2. shadow table, mirroring the source's columns and primary key -------
@@ -228,7 +260,7 @@ std::expected<ResyncStats, Error> run_resync(const Config& cfg, const ResyncOpti
       std::max(1, std::min<int>(opts.workers, static_cast<int>(partitions.size())));
 
   const auto worker = [&]() {
-    auto src = pg::Conn::connect(cfg.source.dsn, ErrorClass::source_connectivity);
+    auto src = pg::Conn::connect(cfg.pg_source().dsn, ErrorClass::source_connectivity);
     if (!src) {
       std::lock_guard lock(mu);
       if (!failed.exchange(true)) first_error = src.error();
@@ -265,7 +297,7 @@ std::expected<ResyncStats, Error> run_resync(const Config& cfg, const ResyncOpti
         break;
       }
       std::lock_guard lock(mu);
-      stats.rows_copied += *rows;
+      built->add_rows(*rows);
       if (opts.verbose) {
         std::printf("  copied %s: %llu rows\n", partitions[index].id().c_str(),
                     static_cast<unsigned long long>(*rows));
@@ -286,24 +318,94 @@ std::expected<ResyncStats, Error> run_resync(const Config& cfg, const ResyncOpti
   }
   if (opts.verbose) {
     std::printf("shadow built: %llu rows at %s\n",
-                static_cast<unsigned long long>(stats.rows_copied),
-                stats.shadow_point.to_string().c_str());
+                static_cast<unsigned long long>(built->rows_copied()),
+                built->consistent_point().to_string().c_str());
   }
-  // The exported snapshot has done its job. Any command on the creating
-  // connection ends the transaction holding it, which releases the xmin it was
-  // pinning on the source — the catch-up rounds below can take a while, and
-  // there is no reason to block vacuum for them.
-  (void)slot_conn->identify_system();
+  return std::unique_ptr<ResyncShadow>(std::move(built));
+}
 
-  // The shadow reflects the source at the consistent point, so that is where its
-  // CDC starts — same handover as the initial snapshot's.
-  if (auto r = dst->query(
-          "INSERT INTO lightbytes.apply_progress (pipeline_id, last_applied_commit_lsn) "
-          "VALUES ($1, $2::pg_lsn) ON CONFLICT (pipeline_id) DO UPDATE SET "
-          "  last_applied_commit_lsn = EXCLUDED.last_applied_commit_lsn",
-          {progress_id, stats.shadow_point.to_string()});
-      !r) {
+std::expected<ResyncStats, Error> run_resync(const Config& cfg, const ResyncOptions& opts,
+                                            const std::atomic<bool>& stop) {
+  ResyncStats stats;
+  if (!cfg.sink_postgres) {
+    return fail(ErrorClass::config, "resync currently targets [sink.postgres] only");
+  }
+  const auto dot = opts.table.find('.');
+  if (dot == std::string::npos || dot == 0 || dot + 1 >= opts.table.size()) {
+    return fail(ErrorClass::config,
+                "--table must be schema-qualified, e.g. --table public.orders (got '" +
+                    opts.table + "')");
+  }
+  const std::string schema = opts.table.substr(0, dot);
+  const std::string table = opts.table.substr(dot + 1);
+  const std::string shadow_ns = "lightbytes";
+  const std::string live = quote_ident(schema) + "." + quote_ident(table);
+  const std::string progress_id = cfg.pipeline_id() + ":resync:" + opts.table;
+
+  if (opts.dry_run) std::printf("resync %s\n", opts.table.c_str());
+
+  // Steps 1-2 are the source's: a shadow table populated at a consistent point, plus the
+  // capture the rounds below stream from. Everything after this point is the same whatever
+  // the source was, which is the whole reason it is split here.
+  auto shadow_obj =
+      source::ops_for(cfg.source_kind).build_shadow(cfg, opts, shadow_ns, stop);
+  if (!shadow_obj) return std::unexpected(shadow_obj.error());
+  const std::string shadow_table = (*shadow_obj)->shadow_table();
+  const std::string shadow = quote_ident(shadow_ns) + "." + quote_ident(shadow_table);
+
+  if (opts.dry_run) {
+    std::printf("  progress id %s\n  replaced    kept as %s.%s_old_<pos>%s\n",
+                progress_id.c_str(), shadow_ns.c_str(), shadow_table.c_str(),
+                opts.drop_replaced ? " (dropped: --drop-replaced)" : "");
+    return stats;
+  }
+
+  stats.shadow_point = (*shadow_obj)->consistent_point();
+  stats.rows_copied = (*shadow_obj)->rows_copied();
+  const std::string slot = (*shadow_obj)->capture_name();
+
+  auto dst = pg::Conn::connect(cfg.sink_postgres->dsn, ErrorClass::sink_connectivity);
+  if (!dst) return std::unexpected(dst.error());
+
+  (*shadow_obj)->release_snapshot();
+
+  // The shadow reflects the source at the consistent point, so that is where its CDC
+  // starts — same handover as the initial snapshot's. The position carries its kind,
+  // because a MySQL ordinal stored in the typed pg_lsn column reads back as an LSN and
+  // then satisfies the replay guard for every real ordinal below it.
+  if (auto r = dst->query(std::string(sink::apply_progress_ddl())); !r) {
     return std::unexpected(r.error());
+  }
+  if (stats.shadow_point.kind() == PositionKind::pg_lsn) {
+    if (auto r = dst->query(
+            "INSERT INTO lightbytes.apply_progress "
+            "  (pipeline_id, last_applied_commit_lsn, position_kind, last_applied_position, "
+            "   last_applied_ordinal) "
+            "VALUES ($1, $2::pg_lsn, 1, $2, $3::numeric) "
+            "ON CONFLICT (pipeline_id) DO UPDATE SET "
+            "  last_applied_commit_lsn = EXCLUDED.last_applied_commit_lsn,"
+            "  position_kind = 1,"
+            "  last_applied_position = EXCLUDED.last_applied_position,"
+            "  last_applied_ordinal = EXCLUDED.last_applied_ordinal",
+            {progress_id, stats.shadow_point.to_string(),
+             std::to_string(stats.shadow_point.ordinal())});
+        !r) {
+      return std::unexpected(r.error());
+    }
+  } else {
+    if (auto r = dst->query(
+            "INSERT INTO lightbytes.apply_progress "
+            "  (pipeline_id, position_kind, last_applied_position, last_applied_ordinal) "
+            "VALUES ($1, $2, $3, $4::numeric) ON CONFLICT (pipeline_id) DO UPDATE SET "
+            "  position_kind = EXCLUDED.position_kind,"
+            "  last_applied_position = EXCLUDED.last_applied_position,"
+            "  last_applied_ordinal = EXCLUDED.last_applied_ordinal",
+            {progress_id, std::to_string(static_cast<int>(stats.shadow_point.kind())),
+             stats.shadow_point.to_string(),
+             std::to_string(stats.shadow_point.ordinal())});
+        !r) {
+      return std::unexpected(r.error());
+    }
   }
 
   // --- 4. catch up, then swap while the live watermark is held still ---------
@@ -358,22 +460,45 @@ std::expected<ResyncStats, Error> run_resync(const Config& cfg, const ResyncOpti
       }
     }
 
-    Lsn live_watermark;
+    // The live pipeline's position, read through the kind-tagged columns rather than the
+    // typed pg_lsn one. This comparison is the entire safety argument for the swap, and a
+    // MySQL ordinal read as an LSN answers it wrongly in the direction that loses data:
+    // `0/5FA` compares below almost every real ordinal, so the shadow would look current
+    // when it was behind.
+    Position live_watermark;
     {
       auto res = dst->query(
-          "SELECT last_applied_commit_lsn::text FROM lightbytes.apply_progress "
+          "SELECT position_kind, last_applied_position FROM lightbytes.apply_progress "
           "WHERE pipeline_id = $1 FOR UPDATE",
-          {cfg.source.slot});
+          {cfg.pipeline_id()});
       if (!res) {
         rollback();
         return std::unexpected(res.error());
       }
-      if (res->rows() > 0) {
-        live_watermark = Lsn::parse(std::string(res->get(0, 0))).value_or(Lsn{});
+      if (res->rows() > 0 && !res->is_null(0, 1)) {
+        const auto kind = static_cast<PositionKind>(std::stoi(std::string(res->get(0, 0))));
+        auto parsed = Position::parse(kind, std::string(res->get(0, 1)));
+        if (!parsed) {
+          // A progress row that does not parse must stop the swap. Treating it as zero
+          // would make the shadow look current and discard whatever the live pipeline had
+          // already applied above it.
+          rollback();
+          return fail(ErrorClass::sink_apply,
+                      "the live pipeline's recorded position '" + std::string(res->get(0, 1)) +
+                          "' did not parse, so the swap cannot be shown to be safe");
+        }
+        live_watermark = *parsed;
       }
     }
+    if (!live_watermark.unset() && !caught->watermark.unset() &&
+        caught->watermark.kind() != live_watermark.kind()) {
+      rollback();
+      return fail(ErrorClass::internal,
+                  "the shadow and the live pipeline recorded positions of different kinds, "
+                  "which cannot be ordered against each other");
+    }
 
-    if (caught->watermark.value < live_watermark.value) {
+    if (caught->watermark < live_watermark) {
       // The live pipeline moved on while we were copying. Everything it applied
       // to the old table above our position would be lost by swapping now, and
       // it will never be re-delivered, so go round again from where we are.
@@ -385,9 +510,23 @@ std::expected<ResyncStats, Error> run_resync(const Config& cfg, const ResyncOpti
       continue;
     }
 
-    const std::string replaced = "rs_old_" + source_oid + "_" + live_watermark.to_string();
+    // `rs_old_<table id>_<position>`. The prefix is load-bearing: it is how an operator
+    // (and the rig) finds kept copies, and keeping it distinct from the shadow's own
+    // `rs_<id>` prefix is what makes a stale shadow index distinguishable from a
+    // legitimately-kept one. The id comes from the shadow's name rather than a Postgres
+    // OID, so it works for a source that has no OIDs.
+    const std::string table_id =
+        shadow_table.starts_with("rs_") ? shadow_table.substr(3) : shadow_table;
+    const std::string replaced = "rs_old_" + table_id + "_" + live_watermark.to_string();
+    // A position's text is not an identifier: a Postgres LSN carries '/', and a MySQL
+    // position carries '|', ':', '-' and a UUID. Anything but alphanumerics becomes '_' so
+    // the name is legal whatever the source was, and the length is capped because Postgres
+    // truncates identifiers at 63 bytes — silently, which would collide two kept copies.
     std::string replaced_ident;
-    for (const char c : replaced) replaced_ident.push_back(c == '/' ? '_' : c);
+    for (const char c : replaced) {
+      replaced_ident.push_back(std::isalnum(static_cast<unsigned char>(c)) ? c : '_');
+    }
+    if (replaced_ident.size() > 60) replaced_ident.resize(60);
 
     // Constraint names have to be moved deliberately. RENAME TO does not touch a
     // table's indexes and SET SCHEMA drags them along, so a naive swap leaves the

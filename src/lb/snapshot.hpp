@@ -39,6 +39,9 @@ struct SnapshotStats {
   std::size_t partitions_skipped = 0;  // already complete from an earlier run
   std::uint64_t rows_copied = 0;
   Lsn consistent_point;
+  // Set by sources whose position is not an LSN. Filling `consistent_point` with a
+  // foreign ordinal would print as a WAL position and read back as one.
+  std::string consistent_point_text;
 };
 
 struct SnapshotOptions {
@@ -48,6 +51,10 @@ struct SnapshotOptions {
   std::uint64_t rows_per_partition = 500000;
   bool resume = false;
   bool verbose = false;
+  // MySQL only: skip FLUSH TABLES WITH READ LOCK, for managed servers that do not allow
+  // it. The position is then taken before the snapshots open, so the window between them
+  // is delivered twice rather than lost.
+  bool no_lock = false;
 };
 
 // Runs the parallel initial load. Creates the replication slot with an

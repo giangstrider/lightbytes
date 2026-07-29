@@ -19,7 +19,11 @@ PORT=${PG_PORT:-54329}
 WORKDIR=$(mktemp -d)
 
 cleanup() {
-  docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
+  # -v removes each container's anonymous data volume too. Without it every rig run
+  # leaves a Postgres or MySQL data directory behind: 416 of them, 34.5 GB, was enough
+  # to make every subsequent rig fail with "postgres never became ready" — which reads
+  # as a broken pipeline rather than a full disk.
+  docker rm -f -v "${CONTAINER}" >/dev/null 2>&1 || true
   rm -rf "${WORKDIR}"
 }
 trap cleanup EXIT

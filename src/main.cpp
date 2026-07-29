@@ -13,6 +13,8 @@
 #include "lb/snapshot.hpp"
 #include "lb/setup_source.hpp"
 #include "lb/status.hpp"
+#include "lb/source/ops.hpp"
+#include "lb/net/http.hpp"
 #include "lb/version.hpp"
 
 namespace {
@@ -51,6 +53,7 @@ struct Args {
   bool dry_run = false;
   std::uint64_t stop_after_rows = 0;
   bool resume = false;
+  bool no_lock = false;
   int workers = 0;
   std::uint64_t rows_per_partition = 0;
   std::string table;
@@ -71,6 +74,7 @@ Args parse_args(int argc, char** argv) {
       args.admin_port = static_cast<std::uint16_t>(std::strtoul(argv[i + 1], nullptr, 10));
     }
     if (std::strcmp(argv[i], "--resume") == 0) args.resume = true;
+    if (std::strcmp(argv[i], "--no-lock") == 0) args.no_lock = true;
     if (std::strcmp(argv[i], "--dry-run") == 0) args.dry_run = true;
     if (std::strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
       args.workers = static_cast<int>(std::strtol(argv[i + 1], nullptr, 10));
@@ -106,10 +110,11 @@ int cmd_snapshot(const Args& args) {
   lb::SnapshotOptions opts;
   opts.verbose = args.verbose;
   opts.resume = args.resume;
+  opts.no_lock = args.no_lock;
   if (args.workers > 0) opts.workers = args.workers;
   if (args.rows_per_partition > 0) opts.rows_per_partition = args.rows_per_partition;
 
-  auto stats = lb::run_snapshot(*cfg, opts, g_stop);
+  auto stats = lb::source::ops_for(cfg->source_kind).snapshot(*cfg, opts, g_stop);
   if (!stats) {
     std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(stats.error().cls)).c_str(),
                  stats.error().message.c_str());
@@ -118,7 +123,9 @@ int cmd_snapshot(const Args& args) {
   std::printf("partitions=%zu copied=%zu skipped=%zu rows=%llu consistent_point=%s\n",
               stats->partitions_total, stats->partitions_done, stats->partitions_skipped,
               static_cast<unsigned long long>(stats->rows_copied),
-              stats->consistent_point.to_string().c_str());
+              stats->consistent_point_text.empty()
+                  ? stats->consistent_point.to_string().c_str()
+                  : stats->consistent_point_text.c_str());
   return 0;
 }
 
@@ -180,11 +187,12 @@ int cmd_resync(const Args& args) {
   opts.verbose = args.verbose;
   opts.dry_run = args.dry_run;
   opts.drop_replaced = args.drop_replaced;
+  opts.no_lock = args.no_lock;
   if (args.workers > 0) opts.workers = args.workers;
   if (args.rows_per_partition > 0) opts.rows_per_partition = args.rows_per_partition;
   if (args.max_rounds > 0) opts.max_rounds = args.max_rounds;
 
-  auto stats = lb::run_resync(*cfg, opts, g_stop);
+  auto stats = lb::source::ops_for(cfg->source_kind).resync(*cfg, opts, g_stop);
   if (!stats) {
     std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(stats.error().cls)).c_str(),
                  stats.error().message.c_str());
@@ -219,7 +227,7 @@ std::expected<lb::Config, int> load_config(const Args& args) {
 int cmd_setup_source(const Args& args) {
   auto cfg = load_config(args);
   if (!cfg) return cfg.error();
-  auto result = lb::setup_source(*cfg, args.dry_run);
+  auto result = lb::source::ops_for(cfg->source_kind).setup(*cfg, args.dry_run);
   if (!result) {
     std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(result.error().cls)).c_str(),
                  result.error().message.c_str());
@@ -240,27 +248,46 @@ int cmd_setup_source(const Args& args) {
 int cmd_status(const Args& args) {
   auto cfg = load_config(args);
   if (!cfg) return cfg.error();
-  auto st = lb::read_status(*cfg);
+  auto st = lb::source::ops_for(cfg->source_kind).status(*cfg);
   if (!st) {
     std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(st.error().cls)).c_str(),
                  st.error().message.c_str());
     return lb::exit_code(st.error().cls);
   }
-  std::printf("pipeline           %s\n", cfg->source.slot.c_str());
-  std::printf("slot               %s%s%s\n",
-              st->slot_exists ? "present" : "MISSING",
-              st->slot_exists ? (st->slot_active ? ", active" : ", idle") : "",
-              st->wal_status.empty() ? "" : (", wal_status=" + st->wal_status).c_str());
-  if (!st->invalidation_reason.empty()) {
-    std::printf("invalidated        %s\n", st->invalidation_reason.c_str());
+  std::printf("pipeline           %s\n", cfg->pipeline_id().c_str());
+  if (st->source == lb::SourceKind::postgres) {
+    // Postgres keeps its exact wording: rigs grep these literals, and the slot's own
+    // vocabulary (restart_lsn, confirmed_flush, wal_status) is what an operator will
+    // cross-check against pg_replication_slots.
+    std::printf("slot               %s%s%s\n",
+                st->slot_exists ? "present" : "MISSING",
+                st->slot_exists ? (st->slot_active ? ", active" : ", idle") : "",
+                st->wal_status.empty() ? "" : (", wal_status=" + st->wal_status).c_str());
+    if (!st->invalidation_reason.empty()) {
+      std::printf("invalidated        %s\n", st->invalidation_reason.c_str());
+    }
+    std::printf("published tables   %zu\n", st->published_tables);
+    std::printf("source WAL end     %s\n", st->current_wal_end.to_string().c_str());
+    std::printf("slot restart_lsn   %s (retaining %s)\n", st->restart_lsn.to_string().c_str(),
+                lb::human_bytes(st->retained_wal_bytes).c_str());
+    std::printf("confirmed_flush    %s\n", st->confirmed_flush_lsn.to_string().c_str());
+  } else {
+    // Every other source reports the same four facts under its own name. Reusing
+    // "slot" and "restart_lsn" here would be actively misleading: nothing is reserved
+    // on our behalf, which is the single most important operational difference.
+    std::printf("%-18s %s\n", st->capture_label.c_str(), st->capture_state.c_str());
+    if (!st->invalidation_reason.empty()) {
+      std::printf("unusable           %s\n", st->invalidation_reason.c_str());
+    }
+    std::printf("selected tables    %zu\n", st->published_tables);
+    std::printf("source log end     %s\n", st->source_end_text.c_str());
+    std::printf("oldest available   %s\n", st->capture_floor_text.c_str());
+    std::printf("source retains     %s\n", lb::human_bytes(st->retained_wal_bytes).c_str());
   }
-  std::printf("published tables   %zu\n", st->published_tables);
-  std::printf("source WAL end     %s\n", st->current_wal_end.to_string().c_str());
-  std::printf("slot restart_lsn   %s (retaining %s)\n", st->restart_lsn.to_string().c_str(),
-              lb::human_bytes(st->retained_wal_bytes).c_str());
-  std::printf("confirmed_flush    %s\n", st->confirmed_flush_lsn.to_string().c_str());
   std::printf("sink               %s\n", st->sink_reachable ? "reachable" : "UNREACHABLE");
-  std::printf("sink watermark     %s\n", st->sink_watermark.to_string().c_str());
+  std::printf("sink watermark     %s\n",
+              st->source == lb::SourceKind::postgres ? st->sink_watermark.to_string().c_str()
+                                                     : st->sink_watermark_text.c_str());
   std::printf("lag                %s\n", lb::human_bytes(st->lag_bytes).c_str());
   if (st->snapshot_partitions_done > 0) {
     std::printf("snapshot           %llu partition(s) complete\n",
@@ -272,7 +299,7 @@ int cmd_status(const Args& args) {
 int cmd_doctor(const Args& args) {
   auto cfg = load_config(args);
   if (!cfg) return cfg.error();
-  auto st = lb::read_status(*cfg);
+  auto st = lb::source::ops_for(cfg->source_kind).status(*cfg);
   if (!st) {
     std::fprintf(stderr, "[%s] %s\n", std::string(lb::to_string(st.error().cls)).c_str(),
                  st.error().message.c_str());
@@ -304,7 +331,7 @@ int cmd_check(const Args& args) {
   }
   std::printf("  [PASS] %-42s\n", "config parses");
 
-  const auto results = lb::run_preflights(*cfg, args.offline);
+  const auto results = lb::source::ops_for(cfg->source_kind).preflight(*cfg, args.offline);
   int pass = 0, warn = 0, fail = 0, skip = 0;
   for (const auto& r : results) {
     std::printf("  [%s] %-42s %s\n", std::string(lb::to_string(r.status)).c_str(),
@@ -324,6 +351,8 @@ int cmd_check(const Args& args) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // Before any HttpClient exists: curl's lazy init is not thread-safe.
+  lb::net::global_init();
   const Args args = parse_args(argc, argv);
 
   if (args.command.empty() || args.command == "help" || args.command == "--help") {

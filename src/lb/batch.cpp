@@ -10,25 +10,25 @@ ColumnBatch::ColumnBatch(const RelationInfo& rel, std::uint64_t batch_id)
       columns_(rel.columns.size()) {}
 
 bool ColumnBatch::append(Op op, Lsn commit_lsn, std::int64_t commit_ts_us,
-                         std::uint32_t txn_seq, const std::vector<pgoutput::Cell>& cells) {
+                         std::uint32_t txn_seq, const std::vector<Cell>& cells) {
   if (sealed_ || cells.size() != columns_.size()) return false;
 
   for (std::size_t c = 0; c < cells.size(); ++c) {
     const auto& cell = cells[c];
     Column& col = columns_[c];
     switch (cell.kind) {
-      case pgoutput::CellKind::null:
+      case CellKind::null:
         col.states.push_back(CellState::null);
         col.offsets.push_back(0);
         col.lengths.push_back(0);
         break;
-      case pgoutput::CellKind::unchanged_toast:
+      case CellKind::unchanged_toast:
         col.states.push_back(CellState::unchanged_toast);
         col.offsets.push_back(0);
         col.lengths.push_back(0);
         break;
-      case pgoutput::CellKind::text:
-      case pgoutput::CellKind::binary: {
+      case CellKind::text:
+      case CellKind::binary: {
         // The single copy out of the receive buffer: after this the batch owns
         // its bytes and the frame can be recycled.
         const auto offset = static_cast<std::uint32_t>(arena_.size());

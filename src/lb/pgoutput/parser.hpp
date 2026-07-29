@@ -9,8 +9,10 @@
 #include <variant>
 #include <vector>
 
+#include "lb/cell.hpp"
 #include "lb/error.hpp"
 #include "lb/lsn.hpp"
+#include "lb/schema.hpp"
 
 namespace lb::pgoutput {
 
@@ -20,20 +22,11 @@ namespace lb::pgoutput {
 // while the receive buffer that produced the frame is pinned. Relation/Type
 // metadata is materialized (it outlives frames in the relation cache).
 
-// One column value inside a TupleData. Four states — the third state
-// (unchanged TOAST) is first-class per DESIGN §5.2: it must never be
-// conflated with NULL or an empty value.
-enum class CellKind : std::uint8_t {
-  null,             // 'n'
-  unchanged_toast,  // 'u' — value not sent; sink must preserve existing value
-  text,             // 't' — text-format bytes
-  binary,           // 'b' — PG binary send() format bytes
-};
-
-struct Cell {
-  CellKind kind = CellKind::null;
-  std::span<const std::byte> data;  // empty for null/unchanged_toast
-};
+// Cells and relation metadata are source-neutral and live in lb/cell.hpp and
+// lb/schema.hpp; the wire format is what is specific to pgoutput, not the shapes
+// it decodes into. Spelled as aliases so pgoutput code keeps reading naturally.
+using CellKind = lb::CellKind;
+using Cell = lb::Cell;
 
 struct TupleData {
   std::vector<Cell> cells;
@@ -64,20 +57,8 @@ struct OriginMsg {
   std::string_view name;
 };
 
-struct RelationColumn {
-  std::string name;
-  std::uint32_t type_oid = 0;
-  std::int32_t typmod = -1;
-  bool is_key = false;
-};
-
-struct RelationMsg {
-  std::uint32_t rel_oid = 0;
-  std::string ns;    // "" means pg_catalog
-  std::string name;
-  char replident = 'd';  // d/f/i/n
-  std::vector<RelationColumn> columns;
-};
+using RelationColumn = lb::ColumnDescriptor;
+using RelationMsg = lb::RelationDescriptor;
 
 struct TypeMsg {
   std::uint32_t type_oid = 0;

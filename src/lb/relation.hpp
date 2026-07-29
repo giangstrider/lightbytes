@@ -6,21 +6,24 @@
 #include <string>
 #include <vector>
 
-#include "lb/pgoutput/parser.hpp"
+#include "lb/schema.hpp"
 
 namespace lb {
 
-// Cached relation metadata. pgoutput Relation messages are the ONLY DDL signal
-// logical decoding provides — a changed definition arrives as a re-sent
-// Relation message, so the cache diffs on every arrival and bumps an epoch.
-// Batches carry their epoch; a change seals in-flight batches for that
+// Cached relation metadata, keyed by the source's relation id.
+//
+// A re-sent descriptor is the ONLY DDL signal most capture mechanisms provide —
+// pgoutput sends a fresh Relation message, MySQL a fresh TABLE_MAP — so the
+// cache diffs on every arrival and bumps an epoch rather than being told what
+// changed. Batches carry their epoch; a change seals in-flight batches for that
 // relation (DESIGN §11).
 struct RelationInfo {
+  SourceKind source = SourceKind::postgres;
   std::uint32_t oid = 0;
   std::string ns;
   std::string name;
   char replident = 'd';
-  std::vector<pgoutput::RelationColumn> columns;
+  std::vector<ColumnDescriptor> columns;
   std::uint32_t epoch = 0;
 
   std::string qualified_name() const { return ns.empty() ? name : ns + "." + name; }
@@ -46,13 +49,13 @@ class RelationCache {
   // Applies a Relation message; returns what changed. The returned pointer is
   // stable for the cache's lifetime (entries are heap-allocated), so batches
   // can hold it while in flight.
-  std::pair<const RelationInfo*, RelationChange> apply(const pgoutput::RelationMsg& msg);
+  std::pair<const RelationInfo*, RelationChange> apply(const RelationDescriptor& msg);
 
   const RelationInfo* find(std::uint32_t oid) const;
   std::size_t size() const { return entries_.size(); }
 
  private:
-  static bool same_definition(const RelationInfo& a, const pgoutput::RelationMsg& b);
+  static bool same_definition(const RelationInfo& a, const RelationDescriptor& b);
 
   std::map<std::uint32_t, std::unique_ptr<RelationInfo>> entries_;
 };

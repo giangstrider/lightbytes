@@ -584,16 +584,29 @@ LB_TEST(api_capabilities_reports_the_real_sinks_and_endpoint_support) {
   LB_REQUIRE(modes != nullptr && modes->as_array() != nullptr);
   LB_CHECK(modes->as_array()->size() == 4);
 
-  // csv and tsv are built in and must be offered whether or not DuckDB loaded;
-  // the rest are honest about what this machine can actually run.
+  // csv, tsv AND parquet are built in and must be offered whether or not DuckDB
+  // loaded — parquet reads through this project's own reader, which is the whole
+  // point of it existing: the static binary can dlopen nothing. The rest are
+  // honest about what this machine can actually run.
+  //
+  // This assertion is why CI caught the capabilities change and a developer
+  // machine with DuckDB installed could not: it used to read
+  // `duckdb == (parquet is listed)`, which is true on both sides of the
+  // implication when DuckDB is present.
   const auto* endpoints = j->find("recon_endpoints");
   LB_REQUIRE(endpoints != nullptr && endpoints->as_array() != nullptr);
   std::string joined;
   for (const auto& e : *endpoints->as_array()) joined += std::string(e.as_string().value_or("")) + ",";
   LB_CHECK(joined.find("postgres") != std::string::npos);
   LB_CHECK(joined.find("csv") != std::string::npos);
+  LB_CHECK(joined.find("parquet") != std::string::npos);
   const bool duckdb = field(*j, "duckdb") == "true";
-  LB_CHECK(duckdb == (joined.find("parquet") != std::string::npos));
+  // json/xlsx/iceberg have no built-in reader, so these are the ones that must
+  // appear if and only if libduckdb loaded here. Offering an operator a
+  // comparison the binary can never run is the lie this endpoint exists to
+  // prevent.
+  LB_CHECK(duckdb == (joined.find("iceberg") != std::string::npos));
+  LB_CHECK(duckdb == (joined.find("xlsx") != std::string::npos));
   LB_CHECK(!field(*j, "duckdb_note").empty());
 }
 

@@ -48,9 +48,21 @@ docker run -d --name "${SRC}" -e POSTGRES_PASSWORD=lb -e POSTGRES_USER=lb -e POS
 docker run -d --name "${DST}" -e POSTGRES_PASSWORD=lb -e POSTGRES_USER=lb -e POSTGRES_DB=target \
   -p "${DST_PORT}:5432" "postgres:${PG_VERSION}" >/dev/null
 
-for i in $(seq 1 60); do src_psql -c "SELECT 1" >/dev/null 2>&1 && break
+# Readiness is checked over TCP (`-h 127.0.0.1`), not over the unix socket.
+#
+# The entrypoint runs a temporary bootstrap server during initdb and that server
+# listens on the SOCKET ONLY, so a socket query can succeed several seconds before
+# anything is reachable on a port. The pipeline connects over TCP from the host,
+# and the window between the two is real: CI failed here with
+# `[sink_connectivity] server closed the connection unexpectedly` five seconds
+# after the containers started, which reads as a broken sink rather than as a
+# server that had not finished starting. This is the `pg_isready lies during
+# initdb` hazard in CLAUDE.md, one layer down.
+for i in $(seq 1 60); do
+  docker exec "${SRC}" psql -h 127.0.0.1 -U lb -d app -tAc "SELECT 1" >/dev/null 2>&1 && break
   [ "$i" = 60 ] && fail "source postgres never became ready"; sleep 1; done
-for i in $(seq 1 60); do dst_psql -c "SELECT 1" >/dev/null 2>&1 && break
+for i in $(seq 1 60); do
+  docker exec "${DST}" psql -h 127.0.0.1 -U lb -d target -tAc "SELECT 1" >/dev/null 2>&1 && break
   [ "$i" = 60 ] && fail "target postgres never became ready"; sleep 1; done
 
 say "provisioning and replicating"

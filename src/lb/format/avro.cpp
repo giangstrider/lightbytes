@@ -294,6 +294,37 @@ std::optional<std::string> read_bytes_field(std::string_view in, std::size_t& of
   return out;
 }
 
+// The entry count of an Avro block, normalised to a usable non-negative count.
+//
+// A block count is signed: a negative one means |count| entries preceded by the block's byte
+// length, which writers that buffer really do emit. Two hazards live in that sign, and both are
+// reachable from a manifest another engine wrote:
+//
+//   1. `-count` is undefined behaviour when the count is INT64_MIN, which the zigzag decoder
+//      produces from ten 0xFF bytes. UBSan caught exactly that on a fuzzed input. Negating
+//      through the unsigned type is well defined for every value.
+//   2. A count is otherwise unbounded, and every entry occupies at least one byte on the wire —
+//      so a count larger than the bytes remaining cannot be honest. Refusing it here bounds the
+//      loop by the file rather than by whatever the file claims. Same argument as the Thrift
+//      container counts, which hung the Parquet footer parser for 1796 seconds.
+std::expected<std::int64_t, Error> avro_block_count(std::string_view file, std::size_t& at,
+                                                    std::int64_t raw, std::string_view what) {
+  const std::uint64_t n =
+      raw < 0 ? -static_cast<std::uint64_t>(raw) : static_cast<std::uint64_t>(raw);
+  if (raw < 0 && !avro_read_zigzag(file, at)) {
+    return std::unexpected(
+        Error{ErrorClass::decode, "truncated Avro " + std::string(what) + " block length"});
+  }
+  const std::size_t remaining = at < file.size() ? file.size() - at : 0;
+  if (n > remaining) {
+    return std::unexpected(Error{ErrorClass::decode,
+                                 "an Avro " + std::string(what) + " block declares " +
+                                     std::to_string(n) +
+                                     " entries, more than the bytes remaining in the file"});
+  }
+  return static_cast<std::int64_t>(n);
+}
+
 // Top-level field names of a record schema, in declaration order.
 //
 // Walked by brace depth rather than parsed, because the interesting schemas here nest: the
@@ -378,16 +409,11 @@ std::expected<Header, Error> read_header(std::string_view file) {
       return std::unexpected(Error{ErrorClass::decode, "truncated Avro file metadata"});
     }
     if (*count == 0) break;
-    // A negative count means the block is byte-length-prefixed; the length is skipped because
-    // the entries that follow are read individually either way.
-    std::int64_t n = *count;
-    if (n < 0) {
-      n = -n;
-      if (!avro_read_zigzag(file, at)) {
-        return std::unexpected(Error{ErrorClass::decode, "truncated Avro metadata block size"});
-      }
-    }
-    for (std::int64_t i = 0; i < n; ++i) {
+    // A negative count means the block is byte-length-prefixed; the length is consumed and
+    // discarded because the entries that follow are read individually either way.
+    const auto n = avro_block_count(file, at, *count, "metadata");
+    if (!n) return std::unexpected(n.error());
+    for (std::int64_t i = 0; i < *n; ++i) {
       auto key = read_bytes_field(file, at);
       auto value = read_bytes_field(file, at);
       if (!key || !value) {
@@ -432,15 +458,10 @@ std::expected<std::string, Error> read_int_array(std::string_view file, std::siz
     const auto count = avro_read_zigzag(file, at);
     if (!count) return std::unexpected(Error{ErrorClass::decode, "truncated Avro array header"});
     if (*count == 0) return out;
-    std::int64_t items = *count;
-    if (items < 0) {
-      items = -items;
-      // The block's byte length, which we do not need but must consume.
-      if (!avro_read_zigzag(file, at)) {
-        return std::unexpected(Error{ErrorClass::decode, "truncated Avro array block length"});
-      }
-    }
-    for (std::int64_t i = 0; i < items; ++i) {
+    // A negative count carries the block's byte length, which we do not need but must consume.
+    const auto items = avro_block_count(file, at, *count, "array");
+    if (!items) return std::unexpected(items.error());
+    for (std::int64_t i = 0; i < *items; ++i) {
       const auto v = avro_read_zigzag(file, at);
       if (!v) return std::unexpected(Error{ErrorClass::decode, "truncated Avro array element"});
       if (!out.empty()) out += ",";
@@ -459,14 +480,9 @@ std::expected<std::string, Error> read_int_bytes_map(std::string_view file, std:
     const auto count = avro_read_zigzag(file, at);
     if (!count) return std::unexpected(Error{ErrorClass::decode, "truncated Avro map header"});
     if (*count == 0) return out;
-    std::int64_t items = *count;
-    if (items < 0) {
-      items = -items;
-      if (!avro_read_zigzag(file, at)) {
-        return std::unexpected(Error{ErrorClass::decode, "truncated Avro map block length"});
-      }
-    }
-    for (std::int64_t i = 0; i < items; ++i) {
+    const auto items = avro_block_count(file, at, *count, "map");
+    if (!items) return std::unexpected(items.error());
+    for (std::int64_t i = 0; i < *items; ++i) {
       const auto key = avro_read_zigzag(file, at);
       if (!key) return std::unexpected(Error{ErrorClass::decode, "truncated Avro map key"});
       auto value = read_bytes_field(file, at);

@@ -23,8 +23,10 @@ BIN=$(cd "$(dirname "${1:?usage: run_resync_rig.sh <lightbytes-binary>}")" && pw
 PG_VERSION=${PG_VERSION:-17}
 SRC="lb-rs-src-$$"
 DST="lb-rs-dst-$$"
-SRC_PORT=${SRC_PORT:-54391}
-DST_PORT=${DST_PORT:-54392}
+# Host ports stay BELOW 32768: 54xxx sits inside the kernel's ephemeral range, so an
+# outbound connection on the host can already hold one when docker tries to bind it.
+SRC_PORT=${SRC_PORT:-15391}
+DST_PORT=${DST_PORT:-15392}
 WORKDIR=$(mktemp -d)
 PIPE_PID=""
 
@@ -52,7 +54,10 @@ docker run -d --name "${DST}" -e POSTGRES_PASSWORD=lb -e POSTGRES_USER=lb -e POS
   -p "${DST_PORT}:5432" "postgres:${PG_VERSION}" >/dev/null
 for c in "${SRC}" "${DST}"; do
   for i in $(seq 1 60); do
-    docker exec "$c" psql -U lb -d app -tAc "SELECT 1" >/dev/null 2>&1 && break
+    # Over TCP, never the unix socket: the entrypoint runs its initdb server with
+    # `listen_addresses=''`, so a socket probe succeeds seconds before anything answers
+    # on the port the pipeline actually connects to.
+    docker exec "$c" psql -h 127.0.0.1 -U lb -d app -tAc "SELECT 1" >/dev/null 2>&1 && break
     [ "$i" = 60 ] && fail "postgres $c never became ready"
     sleep 1
   done

@@ -25,8 +25,10 @@ MYSQL_VERSION=${MYSQL_VERSION:-8.0}
 PG_VERSION=${PG_VERSION:-17}
 SRC="lb-mys-src-$$"
 DST="lb-mys-dst-$$"
-SRC_PORT=${SRC_PORT:-54371}
-DST_PORT=${DST_PORT:-54372}
+# Host ports stay BELOW 32768: 54xxx sits inside the kernel's ephemeral range, so an
+# outbound connection on the host can already hold one when docker tries to bind it.
+SRC_PORT=${SRC_PORT:-15371}
+DST_PORT=${DST_PORT:-15372}
 ROWS=${ROWS:-20000}
 WORKDIR=$(mktemp -d)
 
@@ -61,12 +63,19 @@ docker run -d --name "${DST}" -e POSTGRES_PASSWORD=lb -e POSTGRES_USER=lb -e POS
   -p "${DST_PORT}:5432" "postgres:${PG_VERSION}" >/dev/null
 
 for i in $(seq 1 90); do
-  my -e "SELECT 1" >/dev/null 2>&1 && break
+  # Over TCP, never the unix socket: the entrypoint initialises the database behind a
+  # temporary server started with `--skip-networking`, so a socket probe can be answered
+  # by a server that is about to be shut down and replaced.
+  docker exec "${SRC}" mysql -h 127.0.0.1 --protocol=TCP -ulb -plbpass -N -B -D app \
+    -e "SELECT 1" >/dev/null 2>&1 && break
   [ "$i" = 90 ] && { echo "mysql never became ready"; exit 1; }
   sleep 2
 done
 for i in $(seq 1 60); do
-  dst_psql -tAc "SELECT 1" >/dev/null 2>&1 && break
+  # Over TCP, never the unix socket: the entrypoint runs its initdb server with
+  # `listen_addresses=''`, so a socket probe succeeds seconds before anything answers
+  # on the port the pipeline actually connects to.
+  docker exec "${DST}" psql -h 127.0.0.1 -U lb -d target -tAc "SELECT 1" >/dev/null 2>&1 && break
   [ "$i" = 60 ] && { echo "postgres never became ready"; exit 1; }
   sleep 1
 done
@@ -264,31 +273,72 @@ SELECT 1000000 + n, CONCAT('bulk',n,'@x.io'), n * 1.37, REPEAT(SHA2(n,256), 4),
        '2026-07-28 01:02:03.456', 4294967295 - n, 18446744073709551615 - n
 FROM (WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < ${BULK})
       SELECT n FROM seq) s;"
-echo "   grew the table to $(my -N -e 'SELECT COUNT(*) FROM users') rows"
+# Kept: the check below that the resume is not being handed an already-complete table needs it.
+total_rows=$(my -N -e 'SELECT COUNT(*) FROM users')
+echo "   grew the table to ${total_rows} rows"
 dst_psql -c "DROP SCHEMA app CASCADE; DROP SCHEMA lightbytes CASCADE;" >/dev/null
 lb snapshot --workers 1 --rows-per-partition 2000 --no-lock > "${WORKDIR}/snap.part" 2>&1 &
 snap=$!
 # Poll for the state we actually need — some partitions done, not all — rather than
 # sleeping a fixed time. A fixed sleep is what made the Postgres snapshot resume rig
 # vacuous: the snapshot finished before the kill and the phase tested nothing.
-total_rows=$(my -N -e "SELECT COUNT(*) FROM users")
-total=$(( (total_rows / 2000) + 2 ))
+# The upper bound is the PLAN's own partition count, read from the ledger — not one derived
+# from the row count. Partitions come from the KEY SPAN, not from how many rows sit in it
+# (`information_schema.TABLES.TABLE_ROWS` is not a foundation, CLAUDE.md): 20100 rows spanning a
+# million keys is 502 partitions, where rows/2000 predicts 12. With the row-derived bound the
+# `done < total` half of the condition was false for most of the run, so a poll that first
+# landed past it could never fire again and the phase blamed its own window — which is the CI
+# failure it produced, and it read as a product bug rather than a rig one.
+counts_sql="SELECT (SELECT count(*) FROM lightbytes.snapshot_plan
+                      WHERE pipeline_id='mysql_snapshot_rig'),
+                   (SELECT count(*) FROM lightbytes.snapshot_progress
+                      WHERE pipeline_id='mysql_snapshot_rig')"
+plan_counts() {
+  # Both counts in ONE round trip: each `docker exec` costs enough that two of them measurably
+  # widen the window this loop is trying to land inside.
+  local raw
+  raw=$(dst_psql -tAc "${counts_sql}" 2>/dev/null | tr '|' ' ') || raw=""
+  planned=$(printf '%s' "${raw}" | awk '{print $1+0}')
+  done_now=$(printf '%s' "${raw}" | awk '{print $2+0}')
+}
 interrupted=no
+exited=no
+planned=0
+done_now=0
 for _ in $(seq 1 200); do
-  kill -0 "${snap}" 2>/dev/null || break
-  done_now=$(dst_psql -tAc "SELECT count(*) FROM lightbytes.snapshot_progress
-                              WHERE pipeline_id='mysql_snapshot_rig'" 2>/dev/null || echo 0)
-  if [ "${done_now:-0}" -ge 1 ] && [ "${done_now:-0}" -lt "${total}" ]; then
+  kill -0 "${snap}" 2>/dev/null || { exited=yes; break; }
+  plan_counts
+  if [ "${planned}" -gt 0 ] && [ "${done_now}" -ge 1 ] && [ "${done_now}" -lt "${planned}" ]; then
     kill -9 "${snap}" 2>/dev/null || true
     interrupted=yes
     break
   fi
   sleep 0.2
 done
-wait "${snap}" 2>/dev/null || true
+# Still running after the whole poll budget: kill it, or the `wait` below blocks forever on a
+# snapshot that is simply slower than this phase expected.
+if [ "${interrupted}" = "no" ] && [ "${exited}" = "no" ]; then
+  kill -9 "${snap}" 2>/dev/null || true
+fi
+snap_status=0
+wait "${snap}" 2>/dev/null || snap_status=$?
 if [ "${interrupted}" != "yes" ]; then
-  echo "the snapshot could never be caught mid-flight, so this phase would be vacuous —"
-  echo "the same trap the Postgres snapshot resume rig fell into. Raise ROWS."
+  # Two very different failures reach this branch, and the timing one is only one of them: a
+  # snapshot that DIED also stops being `kill -0`-able, and blaming the poll window for that
+  # sends the next reader somewhere there is no bug. CI hit exactly this — "could never be
+  # caught mid-flight", exit 1, and the snapshot's own output never printed — so the phase now
+  # separates the two and shows the log either way.
+  plan_counts
+  if [ "${exited}" = "yes" ] && [ "${snap_status}" != "0" ]; then
+    echo "the snapshot FAILED (exit ${snap_status}) rather than finishing too quickly to catch;"
+    echo "${done_now}/${planned} partitions were recorded. Its output:"
+    cat "${WORKDIR}/snap.part"
+    exit 1
+  fi
+  echo "the snapshot could never be caught mid-flight — ${done_now}/${planned} partitions"
+  echo "recorded, exit ${snap_status} — so this phase would be vacuous, the same trap the"
+  echo "Postgres snapshot resume rig fell into. Raise BULK (currently ${BULK})."
+  cat "${WORKDIR}/snap.part"
   exit 1
 fi
 partial=$(dst_psql -tAc "SELECT count(*) FROM lightbytes.snapshot_progress

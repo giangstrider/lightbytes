@@ -50,6 +50,21 @@ jobs:
         run: |
           ./build/lightbytes version
           ./build/lightbytes check --offline --config config/lightbytes.example.toml
+      # The rigs bind fixed host ports, and a port inside the kernel's ephemeral range can
+      # already be held by an outbound connection when docker tries to bind it — 32768+ on
+      # Linux, 49152+ on macOS. That is not a hypothetical: `address already in use` failed
+      # the recon-data rig on one matrix entry and the DDL rig on another, and it reads as a
+      # docker or networking fault rather than as a port choice. Asserted rather than
+      # documented, because the next rig to be added will copy an existing one's port block.
+      - name: Rig host ports must stay out of the ephemeral range
+        run: |
+          bad=$(grep -hE '^[A-Z_]*PORT[A-Z_]*=\$\{[A-Z_]*:-[0-9]+\}' tests/integration/run_*.sh \
+                | grep -oE ':-[0-9]+' | tr -d ':-' | sort -u | awk '$1 >= 32768')
+          if [ -n "${bad}" ]; then
+            echo "::error::these rig ports are inside the ephemeral range: $(echo ${bad} | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "all rig host ports are below 32768"
 
   live-check:
     # M0 exit criterion: `lightbytes check` against live Postgres, PG13-17.

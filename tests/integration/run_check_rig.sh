@@ -15,7 +15,9 @@ set -euo pipefail
 LIGHTBYTES_BIN=${1:?usage: run_check_rig.sh <path-to-lightbytes-binary>}
 PG_VERSION=${PG_VERSION:-17}
 CONTAINER="lb-rig-pg${PG_VERSION}-$$"
-PORT=${PG_PORT:-54329}
+# Host ports stay BELOW 32768: 54xxx sits inside the kernel's ephemeral range, so an
+# outbound connection on the host can already hold one when docker tries to bind it.
+PORT=${PG_PORT:-15329}
 WORKDIR=$(mktemp -d)
 
 cleanup() {

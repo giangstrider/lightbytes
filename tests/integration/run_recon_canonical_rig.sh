@@ -29,9 +29,11 @@ CH_VERSION=${CH_VERSION:-24.3}
 PG="lb-canon-pg-$$"
 MY="lb-canon-my-$$"
 CH="lb-canon-ch-$$"
-PG_PORT=${PG_PORT:-54351}
-MY_PORT=${MY_PORT:-33081}
-CH_PORT=${CH_PORT:-54513}
+# Host ports stay BELOW 32768: 54xxx sits inside the kernel's ephemeral range, so an
+# outbound connection on the host can already hold one when docker tries to bind it.
+PG_PORT=${PG_PORT:-15351}
+MY_PORT=${MY_PORT:-13081}
+CH_PORT=${CH_PORT:-15513}
 CH_USER=lbch
 CH_PASS=lbsecret
 WORKDIR=$(mktemp -d)
@@ -61,9 +63,19 @@ docker run -d --name "${CH}" -p "${CH_PORT}:8123" \
   -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
   --ulimit nofile=262144:262144 "clickhouse/clickhouse-server:${CH_VERSION}" >/dev/null
 
-for i in $(seq 1 60); do pgq -c "SELECT 1" >/dev/null 2>&1 && break
+# Readiness is probed over TCP, never over the unix socket. BOTH entrypoints initialise
+# the database behind a temporary server that is deliberately unreachable on the port:
+# Postgres starts it with `listen_addresses=''`, MySQL with `--skip-networking`. So a
+# socket probe is answered by a server that is about to be shut down and replaced, and
+# the fixture load that follows lands in the gap — which is how CI failed here six
+# seconds after the containers started, with no error text at all. The `pg_isready lies
+# during initdb` hazard in CLAUDE.md, one layer down.
+for i in $(seq 1 60); do
+  docker exec "${PG}" psql -h 127.0.0.1 -U lb -d app -tAc "SELECT 1" >/dev/null 2>&1 && break
   [ "$i" = 60 ] && fail "postgres never became ready"; sleep 1; done
-for i in $(seq 1 90); do echo "SELECT 1" | myq >/dev/null 2>&1 && break
+for i in $(seq 1 90); do
+  docker exec "${MY}" mysql -h 127.0.0.1 --protocol=TCP -ulb -plbpass -N -B -D app \
+    -e "SELECT 1" >/dev/null 2>&1 && break
   [ "$i" = 90 ] && fail "mysql never became ready"; sleep 2; done
 for i in $(seq 1 90); do chq "SELECT 1" >/dev/null 2>&1 && break
   [ "$i" = 90 ] && fail "clickhouse never became ready"; sleep 1; done

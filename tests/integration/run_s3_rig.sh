@@ -23,8 +23,10 @@ BIN=$(cd "$(dirname "${1:?usage: run_s3_rig.sh <lightbytes-binary>}")" && pwd)/$
 PG_VERSION=${PG_VERSION:-17}
 SRC="lb-s3-src-$$"
 MINIO="lb-s3-minio-$$"
-SRC_PORT=${SRC_PORT:-54401}
-MINIO_PORT=${MINIO_PORT:-54402}
+# Host ports stay BELOW 32768: 54xxx sits inside the kernel's ephemeral range, so an
+# outbound connection on the host can already hold one when docker tries to bind it.
+SRC_PORT=${SRC_PORT:-15401}
+MINIO_PORT=${MINIO_PORT:-15402}
 BUCKET=lb-test
 RESTARTS=${RESTARTS:-4}
 # `pwd -P` matters: on macOS mktemp returns /var/folders/... which is a symlink
@@ -64,7 +66,10 @@ docker run -d --name "${MINIO}" -p "${MINIO_PORT}:9000" \
   minio/minio:latest server /data >/dev/null
 
 for i in $(seq 1 60); do
-  docker exec "${SRC}" psql -U lb -d app -tAc "SELECT 1" >/dev/null 2>&1 && break
+  # Over TCP, never the unix socket: the entrypoint runs its initdb server with
+  # `listen_addresses=''`, so a socket probe succeeds seconds before anything answers
+  # on the port the pipeline actually connects to.
+  docker exec "${SRC}" psql -h 127.0.0.1 -U lb -d app -tAc "SELECT 1" >/dev/null 2>&1 && break
   [ "$i" = 60 ] && fail "postgres never became ready"
   sleep 1
 done

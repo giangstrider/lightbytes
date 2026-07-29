@@ -13,9 +13,11 @@
 // string next to a null so the two cannot be conflated, and a nested array written through
 // the `encoded` escape hatch.
 
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -378,6 +380,43 @@ LB_TEST(avro_field_names_are_read_at_the_top_level_only) {
     LB_CHECK(got.error().message.find("nested") != std::string::npos);
     LB_CHECK(got.error().message.find("shifted") == std::string::npos);
   }
+}
+
+LB_TEST(avro_reader_refuses_a_block_count_it_cannot_negate) {
+  // A block count is signed and the negative form means |count| entries. `-count` is undefined
+  // behaviour for INT64_MIN, and a zigzag varint of ten 0xFF-ish bytes decodes to exactly that:
+  // UBSan caught it in CI as "negation of -9223372036854775808 cannot be represented".
+  //
+  // The value has to be built here rather than described, because it is the boundary that makes
+  // the bug reachable — a merely large count negates fine and proves nothing. Ten bytes: nine
+  // with the continuation bit set and seven value bits each (63 bits), then a final 0x01 that
+  // supplies bit 63, so the accumulator is all ones and the un-zigzag is INT64_MIN.
+  std::string file = "Obj\x01";
+  for (int i = 0; i < 9; ++i) file.push_back('\xFF');
+  file.push_back('\x01');
+
+  // Cross-check the premise before trusting the assertion: if this varint did not really decode
+  // to INT64_MIN the test would pass while exercising nothing, which is the vacuous-test trap.
+  std::size_t at = 4;
+  const auto decoded = lb::format::avro_read_zigzag(file, at);
+  LB_REQUIRE(decoded.has_value());
+  LB_CHECK(*decoded == std::numeric_limits<std::int64_t>::min());
+
+  const std::vector<AvroField> fields = {{.name = "x", .type = AvroType::int64, .field_id = 1}};
+
+  // With nothing after the count, the negative form's block length is what is missing, and that
+  // is what the error must say.
+  const auto truncated = lb::format::AvroReader::read(file, fields);
+  LB_REQUIRE(!truncated.has_value());
+  LB_CHECK(truncated.error().message.find("truncated Avro metadata block length") !=
+           std::string::npos);
+
+  // Given that byte, the negation completes — 2^63, well defined through the unsigned type — and
+  // the count is then refused for exceeding the file rather than driving the loop.
+  file.push_back('\x02');
+  const auto bounded = lb::format::AvroReader::read(file, fields);
+  LB_REQUIRE(!bounded.has_value());
+  LB_CHECK(bounded.error().message.find("more than the bytes remaining") != std::string::npos);
 }
 
 LB_TEST(avro_writer_refuses_the_reader_only_types) {

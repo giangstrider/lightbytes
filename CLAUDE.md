@@ -134,7 +134,7 @@ regressed rather than that the check is optional.
 
 Two tiers, and both matter:
 
-- **Unit** (`tests/`, ~374 cases) — a dependency-free harness in `lb_test.hpp`.
+- **Unit** (`tests/`, ~532 cases) — a dependency-free harness in `lb_test.hpp`.
   `LB_TEST(name)` registers, `LB_CHECK(expr)` asserts.
 - **Integration rigs** (`tests/integration/*.sh`) — real Postgres in Docker.
   These are where the real bugs have been found; every bug fixed so far came
@@ -220,10 +220,19 @@ that the kill actually interrupted something.
   retries `START_REPLICATION` on "is active for PID" — that retry is what makes
   crash restart hands-free.
 - **Rigs use fixed host ports, so ad-hoc debugging containers collide with them.** A leftover
-  container holding 54402 made the heartbeat, invalidation and S3 rigs all fail at startup with a
-  docker networking error that looks nothing like a port conflict. `docker rm -f -v $(docker ps
-  -aq)` before a regression run, or the failures read as a code regression. The rig ports are
+  container holding a rig's port made the heartbeat, invalidation and S3 rigs all fail at startup
+  with a docker networking error that looks nothing like a port conflict. `docker rm -f -v $(docker
+  ps -aq)` before a regression run, or the failures read as a code regression. The rig ports are
   env-overridable (`SRC_PORT`, `DST_PORT`, ...) if two runs must overlap.
+- **A rig port must stay below 32768, because the ephemeral range starts there.** The rigs were
+  on 54xxx and 33xxx, which is inside the kernel's ephemeral range on *both* platforms — 32768+
+  on Linux, 49152+ on macOS. So any outbound connection on the host (a registry pull, apt, curl)
+  can be holding a rig's port at the moment docker tries to bind it, and the container start dies
+  with `address already in use` naming a port nothing is listening on. This is not the leftover-
+  container case above and `docker ps` shows nothing: it failed the recon-data rig on one CI
+  matrix entry and the DDL rig on another, at random, and reads as a docker fault rather than as
+  a port choice. Everything is now on 15xxx/13xxx and CI asserts the rule, because the next rig
+  added will copy an existing one's port block.
 - **`docker rm -f` without `-v` leaks the container's data volume, and the suite dies of
   it.** Every rig creates an anonymous volume for its Postgres or MySQL data directory.
   416 of them, 34.5 GB, was enough that every rig started failing with "postgres never
@@ -232,6 +241,17 @@ that the kill actually interrupted something.
   `docker system df` before the code.
 - **`pg_isready` lies during initdb.** It can succeed against the temporary
   bootstrap server before the target database exists; rigs query the database.
+- **Querying the database is not enough either — the probe has to go over TCP.** Both
+  entrypoints initialise behind a temporary server that is deliberately unreachable on the
+  port: Postgres starts it with `-c listen_addresses=''`, MySQL with `--skip-networking`
+  (read them, don't infer them — the flags are right there in
+  `/usr/local/bin/docker-entrypoint.sh`). A `docker exec psql`/`mysql` probe goes over the
+  unix socket, so it is answered by a server that is about to be shut down and replaced,
+  seconds before anything answers on the port the pipeline connects to. The window is real
+  and one-sided: it cost live-check(17) a `[sink_connectivity] server closed the connection
+  unexpectedly`, and later killed the recon-canonical rig six seconds after startup with no
+  error text at all. Every rig now probes with `psql -h 127.0.0.1` / `mysql --protocol=TCP`.
+  A fast developer machine flips both at once and cannot show you this.
 - **"Caught up" is not "nothing pending".** The pivot can hold committed rows in
   an unsealed batch, and a streamed transaction can sit in per-xid staging —
   neither shows up in the sink's pending list, and in both cases
@@ -422,6 +442,15 @@ that the kill actually interrupted something.
   uses of it in snapshot chunking both degenerated to one giant partition. Chunk from the
   key span, which is exact: a unique key means a range of width W holds at most W rows, so
   a step of `rows_per_partition` is a hard bound needing no statistics at all.
+  **Corollary for anything that predicts the partition count:** it is a function of the key
+  span, not of the row count, so `rows / rows_per_partition` is not it. 20100 rows spanning a
+  million keys is 502 partitions where that formula says 12. The MySQL snapshot rig used the
+  formula as the upper bound of its "some partitions done, not all" kill condition, which made
+  the condition false for most of the run — so a poll that first landed past it could never
+  fire, and the phase reported "the snapshot could never be caught mid-flight" while the
+  snapshot was still going. Read the real bound from `lightbytes.snapshot_plan`, which is
+  persisted for exactly this reason. Watch for the shape generally: a rig that reports its own
+  window as the problem is often computing the window wrong.
 - **Grep build output for `warning:` as well as `error:`.** `-Wall -Wextra` is on, and a switch
   missing an enum case, a stored-but-never-read member, or a sign-compare are all reported — but a
   filter of `grep -E "error"` throws them away. An unused private field in particular is worth

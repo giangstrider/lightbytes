@@ -32,10 +32,12 @@ SRC="lb-ib-src-$$"
 MINIO="lb-ib-minio-$$"
 SPARK="lb-ib-spark-$$"
 REST="lb-ib-rest-$$"
-REST_PORT=${REST_PORT:-54393}
+# Host ports stay BELOW 32768: 54xxx sits inside the kernel's ephemeral range, so an
+# outbound connection on the host can already hold one when docker tries to bind it.
+REST_PORT=${REST_PORT:-15393}
 NET="lb-ib-net-$$"
-SRC_PORT=${SRC_PORT:-54391}
-MINIO_PORT=${MINIO_PORT:-54392}
+SRC_PORT=${SRC_PORT:-15391}
+MINIO_PORT=${MINIO_PORT:-15392}
 RESTARTS=${RESTARTS:-4}
 BUCKET=lakehouse
 WORKDIR=$(mktemp -d)
@@ -67,7 +69,10 @@ docker run -d --name "${MINIO}" --network "${NET}" \
   -p "${MINIO_PORT}:9000" minio/minio server /data >/dev/null
 
 for i in $(seq 1 60); do
-  src_psql -tAc "SELECT 1" >/dev/null 2>&1 && break
+  # Over TCP, never the unix socket: the entrypoint runs its initdb server with
+  # `listen_addresses=''`, so a socket probe succeeds seconds before anything answers
+  # on the port the pipeline actually connects to.
+  docker exec "${SRC}" psql -h 127.0.0.1 -U lb -d app -tAc "SELECT 1" >/dev/null 2>&1 && break
   [ "$i" = 60 ] && fail "postgres never became ready"
   sleep 1
 done

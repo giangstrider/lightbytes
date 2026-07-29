@@ -28,8 +28,10 @@ MYSQL_VERSION=${MYSQL_VERSION:-8.0}
 PG_VERSION=${PG_VERSION:-17}
 SRC="lb-myctl-src-$$"
 DST="lb-myctl-dst-$$"
-SRC_PORT=${SRC_PORT:-54395}
-DST_PORT=${DST_PORT:-54396}
+# Host ports stay BELOW 32768: 54xxx sits inside the kernel's ephemeral range, so an
+# outbound connection on the host can already hold one when docker tries to bind it.
+SRC_PORT=${SRC_PORT:-15395}
+DST_PORT=${DST_PORT:-15396}
 API_PORT=${API_PORT:-7695}
 WORKDIR=$(mktemp -d)
 SERVE_PID=""
@@ -129,12 +131,19 @@ docker run -d --name "${DST}" -e POSTGRES_PASSWORD=lb -e POSTGRES_USER=lb -e POS
   -p "${DST_PORT}:5432" "postgres:${PG_VERSION}" >/dev/null
 
 for i in $(seq 1 90); do
-  my -e "SELECT 1" >/dev/null 2>&1 && break
+  # Over TCP, never the unix socket: the entrypoint initialises the database behind a
+  # temporary server started with `--skip-networking`, so a socket probe can be answered
+  # by a server that is about to be shut down and replaced.
+  docker exec "${SRC}" mysql -h 127.0.0.1 --protocol=TCP -ulb -plbpass -N -B -D app \
+    -e "SELECT 1" >/dev/null 2>&1 && break
   [ "$i" = 90 ] && fail "mysql never became ready"
   sleep 2
 done
 for i in $(seq 1 60); do
-  dst_psql -tAc "SELECT 1" >/dev/null 2>&1 && break
+  # Over TCP, never the unix socket: the entrypoint runs its initdb server with
+  # `listen_addresses=''`, so a socket probe succeeds seconds before anything answers
+  # on the port the pipeline actually connects to.
+  docker exec "${DST}" psql -h 127.0.0.1 -U lb -d target -tAc "SELECT 1" >/dev/null 2>&1 && break
   [ "$i" = 60 ] && fail "postgres never became ready"
   sleep 1
 done

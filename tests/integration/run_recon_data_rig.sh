@@ -14,8 +14,10 @@ LIGHTBYTES_BIN=${1:?usage: run_recon_data_rig.sh <path-to-lightbytes-binary>}
 PG_VERSION=${PG_VERSION:-17}
 SRC="lb-rdata-src-$$"
 DST="lb-rdata-dst-$$"
-SRC_PORT=${SRC_PORT:-54361}
-DST_PORT=${DST_PORT:-54362}
+# Host ports stay BELOW 32768: 54xxx sits inside the kernel's ephemeral range, so an
+# outbound connection on the host can already hold one when docker tries to bind it.
+SRC_PORT=${SRC_PORT:-15361}
+DST_PORT=${DST_PORT:-15362}
 WORKDIR=$(mktemp -d)
 
 cleanup() {

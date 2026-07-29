@@ -518,6 +518,21 @@ that the kill actually interrupted something.
   lives. This is reached by the ordinary stop path, not an exotic one: SIGTERM kills the
   shell and the `sleep` it already started carries on holding the pipe. Draining after
   the reap is therefore bounded (2s) rather than open-ended.
+- **A piped fd nobody reads is a deadlock, not a discarded stream.** `spawn(..., {stdio:
+  ["ignore","ignore","pipe"]})` and no `on("data")` handler gives the child a 64 KiB buffer and
+  then blocks it forever. Headless Chrome is chatty on stderr (GPU, vulkan, fontconfig), so
+  `browser_check.js` could block it *before* it wrote `DevToolsActivePort` — surfacing as
+  "chrome never reported a debugging port", which reads as a slow start and is not one. Drain
+  it (bounded) rather than switching to `"ignore"`: what the child said on stderr is the only
+  evidence available when the launch really does fail.
+- **`echo "$x" | grep -q` under `set -o pipefail` can report the opposite of the truth.**
+  `grep -q` exits the instant it matches, so the writer can die of EPIPE — and pipefail then
+  makes the PIPELINE non-zero *even though the match succeeded*. `|| fail` becomes a false
+  failure, and, worse, `&& fail` becomes unreachable, so a negative assertion silently stops
+  being able to fire. The rigs use `grep … <<<"$x"` throughout: a herestring has no pipe and
+  no reader to close it. (This was found while chasing a control-rig failure whose cause is
+  still not established — removing the mechanism is not the same as having reproduced it, and
+  the rig now prints the HTTP status and body size so the next occurrence is diagnosable.)
 - **A process signalled before it installs its handler dies of the default disposition.**
   `posix_spawn` returns as soon as the child exists, which is well before a shell has run
   `trap` or before `lightbytes run` reaches its `std::signal` calls. Any test that

@@ -172,7 +172,7 @@ compare "rows written through a job started over the API" 60
 # ---------------------------------------------------------------- 3
 say "3. the one-run-per-pipeline guard refuses a second stream by name"
 second=$(api POST "/api/pipelines/${pipeline_id}/jobs" '{"verb":"run"}')
-echo "${second}" | grep -q "already has a running" \
+grep -q "already has a running" <<<"${second}" \
   || fail "a second run was not refused: ${second}"
 # A different verb is still allowed: only the streaming one is exclusive.
 check_job=$(api POST "/api/pipelines/${pipeline_id}/jobs" '{"verb":"check"}' | jget id)
@@ -278,8 +278,8 @@ api GET "/api/jobs/${check_job}/log" | grep -q "config parses" \
   || fail "check job output does not look like check output"
 
 status=$(api GET "/api/pipelines/${pipeline_id}/status")
-echo "${status}" | grep -q '"slot_exists":true' || fail "status did not report the slot: ${status}"
-echo "${status}" | grep -q '"sink_reachable":true' || fail "status did not reach the sink"
+grep -q '"slot_exists":true' <<<"${status}" || fail "status did not report the slot: ${status}"
+grep -q '"sink_reachable":true' <<<"${status}" || fail "status did not reach the sink"
 wm=$(echo "${status}" | jget sink_watermark)
 [ -n "${wm}" ] && [ "${wm}" != "0/0" ] || fail "status reported no watermark: ${wm}"
 
@@ -312,7 +312,7 @@ out=$("${BIN}" serve --state "${WORKDIR}/other.db" --port $((API_PORT + 1)) \
 rc=$?
 set -e
 [ "${rc}" -ne 0 ] || fail "serve bound 0.0.0.0 with no token"
-echo "${out}" | grep -q "without a token" || fail "refusal did not explain itself: ${out}"
+grep -q "without a token" <<<"${out}" || fail "refusal did not explain itself: ${out}"
 
 say "11. with a token, /api needs it and /healthz does not"
 "${BIN}" serve --state "${WORKDIR}/tok.db" --port $((API_PORT + 2)) --token secret123 \
@@ -334,11 +334,19 @@ base="http://127.0.0.1:$((API_PORT + 2))"
 kill -9 "${TOK_PID}" 2>/dev/null || true
 
 say "12. the dashboard is served from inside the binary"
-page=$(curl -sS "http://127.0.0.1:${API_PORT}/")
-echo "${page}" | grep -q "<title>lightbytes</title>" || fail "the dashboard was not served"
+# The HTTP status and size are captured alongside the body, because this check failed once in
+# CI with nothing to go on — "the dashboard was not served" and no statement of what WAS. The
+# cause is still not established: 680 requests against a live `serve`, sequential and 12-way
+# concurrent, could not produce a short or empty body. So the evidence is collected up front
+# rather than guessed at after the next occurrence.
+page_status=$(curl -sS -o "${WORKDIR}/dash.html" -w '%{http_code}' \
+              "http://127.0.0.1:${API_PORT}/") || fail "curl could not reach the dashboard"
+page=$(cat "${WORKDIR}/dash.html")
+grep -q "<title>lightbytes</title>" <<<"${page}" \
+  || fail "the dashboard was not served: HTTP ${page_status}, ${#page} bytes, starts: $(head -c 200 <<<"${page}")"
 # No CDN, no npm: a page that fetches anything at load contradicts the
 # single-binary point, and would be blank on an air-gapped host.
-echo "${page}" | grep -Eq 'src="https?://|href="https?://' \
+grep -Eq 'src="https?://|href="https?://' <<<"${page}" \
   && fail "the dashboard references an external resource"
 
 # And its render path is exercised against the payloads this very server just

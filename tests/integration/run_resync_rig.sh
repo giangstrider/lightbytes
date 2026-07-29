@@ -198,7 +198,7 @@ out2=$("${BIN}" resync --config "${WORKDIR}/pipe.toml" --table public.orders --d
   echo "${out2}"; fail "second resync exited non-zero"
 }
 echo "${out2}" | sed 's/^/   | /'
-echo "${out2}" | grep -q "kept as" && fail "--drop-replaced still kept the old table"
+grep -q "kept as" <<<"${out2}" && fail "--drop-replaced still kept the old table"
 # relkind='r': pg_class holds the kept table's index under the same prefix.
 leftovers=$(dst_psql -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
                            WHERE n.nspname='lightbytes' AND c.relname LIKE 'rs_old_%' AND c.relkind='r'")

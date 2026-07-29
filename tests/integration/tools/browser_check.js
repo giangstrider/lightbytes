@@ -113,18 +113,35 @@ async function launch() {
     "about:blank",
   ], { stdio: ["ignore", "ignore", "pipe"] });
 
+  // Chrome's stderr MUST be drained. A piped fd nobody reads fills its 64 KiB buffer and then
+  // blocks the writer — and headless Chrome is chatty on stderr (GPU, vulkan, fontconfig), so
+  // it could block *before* writing DevToolsActivePort and then never report a port at all.
+  // That is what "chrome never reported a debugging port" was in CI: not a slow start, a
+  // deadlock against this process. Kept rather than switched to "ignore" because what Chrome
+  // said is the only evidence available when the launch does fail.
+  let stderr = "";
+  proc.stderr.on("data", (chunk) => {
+    stderr += chunk;
+    if (stderr.length > 64 * 1024) stderr = stderr.slice(-64 * 1024);  // bounded, still drained
+  });
+  proc.stderr.on("error", () => {});
+
+  // 60s, not 10. A cold headless Chrome on a loaded CI runner genuinely takes longer than ten
+  // seconds, and this wait is not the thing under test — a timeout here is a false failure.
   const portFile = path.join(profile, "DevToolsActivePort");
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 1200; i++) {
     if (fs.existsSync(portFile)) {
       const text = fs.readFileSync(portFile, "utf8").split("\n");
       if (text.length >= 2 && text[0].trim()) {
         return { proc, profile, port: Number(text[0].trim()) };
       }
     }
-    if (proc.exitCode !== null) throw new Error(`chrome exited (${proc.exitCode})`);
+    if (proc.exitCode !== null) {
+      throw new Error(`chrome exited (${proc.exitCode}); its stderr:\n${stderr.trim()}`);
+    }
     await sleep(50);
   }
-  throw new Error("chrome never reported a debugging port");
+  throw new Error(`chrome never reported a debugging port in 60s; its stderr:\n${stderr.trim()}`);
 }
 
 // ------------------------------------------------------------------- the run

@@ -218,17 +218,17 @@ compare "rows written through a job started over the API" 90
 # ---------------------------------------------------------------- 3
 say "3. status speaks the SOURCE's vocabulary, not Postgres slot vocabulary"
 status=$(api GET "/api/pipelines/${pipeline_id}/status")
-echo "${status}" | grep -q '"source":"mysql"' || fail "status did not report a MySQL source: ${status}"
-echo "${status}" | grep -q '"sink_reachable":true' || fail "status did not reach the sink"
+grep -q '"source":"mysql"' <<<"${status}" || fail "status did not report a MySQL source: ${status}"
+grep -q '"sink_reachable":true' <<<"${status}" || fail "status did not reach the sink"
 # The assertion this rig exists for. A binlog reserves nothing on our behalf, so
 # reporting it in slot vocabulary would mislead an operator about the one thing
 # that differs most between the two sources.
 for word in restart_lsn wal_status confirmed_flush_lsn slot_exists slot_active; do
-  echo "${status}" | grep -q "\"${word}\"" \
+  grep -q "\"${word}\"" <<<"${status}" \
     && fail "status leaked Postgres slot vocabulary '${word}' for a binlog: ${status}"
 done
 for word in capture_floor source_end sink_watermark capture_label; do
-  echo "${status}" | grep -q "\"${word}\"" \
+  grep -q "\"${word}\"" <<<"${status}" \
     || fail "status is missing '${word}' for a MySQL source: ${status}"
 done
 wm=$(echo "${status}" | jget sink_watermark)
@@ -296,7 +296,7 @@ say "6. the one-run-per-pipeline guard refuses a second stream"
 # server_id evict each other, and the victim dies with error 1236 naming a uuid
 # nobody typed. Postgres gets this free from the slot name.
 second=$(api POST "/api/pipelines/${pipeline_id}/jobs" '{"verb":"run"}')
-echo "${second}" | grep -q "already has a running" || fail "a second run was not refused: ${second}"
+grep -q "already has a running" <<<"${second}" || fail "a second run was not refused: ${second}"
 
 # ---------------------------------------------------------------- 7
 say "7. a clean stop is honoured by SIGTERM, and the pipeline resumes"
@@ -327,11 +327,11 @@ for i in $(seq 1 120); do
 done
 [ "${state}" != "running" ] || fail "check job never finished"
 log=$(api GET "/api/jobs/${check_job}/log")
-echo "${log}" | grep -q "config parses" || fail "check job output does not look like check output"
+grep -q "config parses" <<<"${log}" || fail "check job output does not look like check output"
 # The 14 MySQL preflights refuse a silently-wrong server setting by name. A
 # preflight that shipped a raw server error as its detail is how the heartbeat
 # check came to be broken on PG17, so any ERROR here is a failure.
-echo "${log}" | grep -q "binlog" || fail "check output names no MySQL-specific preflight"
+grep -q "binlog" <<<"${log}" || fail "check output names no MySQL-specific preflight"
 
 # ---------------------------------------------------------------- 9
 say "9. a recon job reaches a MySQL endpoint and records a verdict"

@@ -130,7 +130,7 @@ say "0) the store honours If-None-Match, or the catalog is unsafe"
 # writers both believe they committed. The sink probes at startup and refuses; assert the probe
 # concludes the right thing here rather than discovering it in production.
 out=$(replicate --verbose 2>&1) || { echo "${out}"; fail "first run failed"; }
-echo "${out}" | grep -q "If-None-Match" || fail "the sink did not report the atomic-commit mechanism"
+grep -q "If-None-Match" <<<"${out}" || fail "the sink did not report the atomic-commit mechanism"
 echo "   MinIO honours conditional PUT; filesystem catalog accepted"
 
 say "1) initial workload"

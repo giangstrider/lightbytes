@@ -77,9 +77,9 @@ echo "${out}"
 # passes unnoticed. The heartbeat check shipped exactly like that on PG17, where
 # pg_logical_emit_message grew a fourth argument and a hardcoded signature no
 # longer resolved.
-if echo "${out}" | grep -q "ERROR:"; then
+if grep -q "ERROR:" <<<"${out}"; then
   echo "a preflight leaked a raw server error:"
-  echo "${out}" | grep "ERROR:"
+  grep "ERROR:" <<<"${out}"
   exit 1
 fi
 echo "   no preflight leaked a server error"

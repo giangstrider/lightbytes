@@ -534,7 +534,7 @@ expect_out "rows right            2000" "every row group was walked, not just th
 # The assertion this phase exists for. Without it the fallback could have taken
 # over and the phase would be a second DuckDB test wearing a different name.
 expect_out "Parquet (" "the BUILT-IN reader was used"
-echo "${OUT}" | grep -q "DuckDB" && fail "23b fell back to DuckDB; it proves nothing"
+grep -q "DuckDB" <<<"${OUT}" && fail "23b fell back to DuckDB; it proves nothing"
 
 if command -v duckdb >/dev/null 2>&1; then
 say "23c. the two Parquet readers must agree on the same file"

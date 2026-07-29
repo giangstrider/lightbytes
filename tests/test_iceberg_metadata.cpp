@@ -43,6 +43,14 @@ std::string run_python(const std::string& body) {
     while (std::fgets(buf, sizeof(buf), pipe) != nullptr) out += buf;
     ::pclose(pipe);
   }
+// A module the venv does not have is an ENVIRONMENT answer, not a differential failure. Skipped
+  // loudly rather than failed, so a machine without it is not blocked — and CI installs every one of
+  // them AND asserts they import, so a skip there would mean the venv step regressed rather than
+  // that the check is optional.
+  if (out.find("ModuleNotFoundError") != std::string::npos) {
+    std::printf("    SKIP: the verification venv is missing a module — %s", out.c_str());
+    return "SKIP";
+  }
   return out;
 }
 

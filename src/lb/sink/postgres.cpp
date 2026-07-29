@@ -615,10 +615,19 @@ std::expected<ApplyStats, Error> PostgresSink::apply(const std::vector<BatchPtr>
   // we drop all but one — but the position has to move past them anyway, or a
   // catch-up on a busy database never converges.
   Lsn stream_watermark{watermark_.unset() ? 0 : watermark_.ordinal()};
+  // The furthest position in this group, in the SOURCE's own space. A batch from a
+  // non-Postgres source carries one; a Postgres batch leaves it unset because its
+  // ordinal is its position.
+  Position stream_position;
   std::vector<const ColumnBatch*> live;
   for (const auto& b : batches) {
     if (b->empty()) continue;
     if (b->last_lsn().value > stream_watermark.value) stream_watermark = b->last_lsn();
+    if (const auto& carried = b->commit_position();
+        !carried.unset() &&
+        (stream_position.unset() || carried.ordinal() >= stream_position.ordinal())) {
+      stream_position = carried;
+    }
     // Compared as ordinals within one space. The kind check above is what makes this
     // safe: a number from another source's space is not a smaller position, it is a
     // different unit.
@@ -629,10 +638,19 @@ std::expected<ApplyStats, Error> PostgresSink::apply(const std::vector<BatchPtr>
   if (live.empty()) {
     // Nothing here is ours. Safe to record the position on its own: there is no
     // data of ours to keep it company, exactly as on the idle path.
+    //
+    // In the SOURCE's space, not as a bare LSN. This path is reached almost only
+    // during a resync, where the stream carries every published relation and all
+    // but one are dropped — so for a MySQL source it fired with a Postgres LSN
+    // over a MySQL watermark and `advance_watermark` refused it, killing the
+    // catch-up. It reproduced only under load, because it needs the live pipeline
+    // to write to another table inside the catch-up window; locally the group was
+    // usually empty or entirely ours. Same root cause as the two entries already
+    // in the bug table: a position is a number *plus the space it lives in*.
     if (watermark_.unset() || stream_watermark.value > watermark_.ordinal()) {
-      if (auto r = advance_watermark(Position::pg(stream_watermark)); !r) {
-        return std::unexpected(r.error());
-      }
+      const Position pos =
+          stream_position.unset() ? Position::pg(stream_watermark) : stream_position;
+      if (auto r = advance_watermark(pos); !r) return std::unexpected(r.error());
       stats.watermark = watermark_;
     }
     return stats;

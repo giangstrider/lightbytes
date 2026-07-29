@@ -98,6 +98,27 @@ add_library(lb_core
   src/lb/pivot.cpp
   src/lb/position.cpp
   src/lb/recovery.cpp
+  src/lb/recon/canonical.cpp
+  src/lb/recon/canonical_local.cpp
+  src/lb/recon/compare.cpp
+  src/lb/recon/csv.cpp
+  src/lb/recon/compat.cpp
+  src/lb/recon/endpoint.cpp
+  src/lb/recon/endpoint_clickhouse.cpp
+  src/lb/recon/diff_writer.cpp
+  src/lb/recon/duckdb_api.cpp
+  src/lb/recon/endpoint_csv.cpp
+  src/lb/recon/endpoint_duckdb.cpp
+  src/lb/recon/endpoint_mysql.cpp
+  src/lb/recon/endpoint_postgres.cpp
+  src/lb/recon/local_scan.cpp
+  src/lb/recon/metrics.cpp
+  src/lb/recon/native_types.cpp
+  src/lb/recon/report.cpp
+  src/lb/recon/run.cpp
+  src/lb/recon/scan.cpp
+  src/lb/recon/spill.cpp
+  src/lb/recon/schema_diff.cpp
   src/lb/relation.cpp
   src/lb/source/pg_types.cpp
   src/lb/source/postgres.cpp
@@ -189,6 +210,15 @@ if(LB_BUILD_TESTS)
     tests/test_snowflake_auth.cpp
     tests/test_iceberg_sink.cpp
     tests/test_iceberg_locate.cpp
+    tests/test_recon_compat.cpp
+    tests/test_recon_native_types.cpp
+    tests/test_recon_csv.cpp
+    tests/test_recon_diff_writer.cpp
+    tests/test_recon_duckdb.cpp
+    tests/test_recon_metrics.cpp
+    tests/test_recon_scan.cpp
+    tests/test_recon_spill.cpp
+    tests/test_recon_schema.cpp
   )
   target_link_libraries(lightbytes_tests PRIVATE lb_core)
   add_test(NAME unit COMMAND lightbytes_tests)

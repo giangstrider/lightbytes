@@ -12,6 +12,20 @@ one machine, larger-than-memory by design, no cluster, no broker, no JVM,
 no orchestrator. Distributed operation is a non-goal *by conviction*, not a
 limitation to fix later.
 
+**A second axis, decided 2026-07-28: data reconciliation.** Not a feature of the
+pipeline but a peer capability — compare two things, where either may be a
+database, a file or an object store: schemas (with an interchange-compatibility
+verdict across families), keys, whole-row hashes, and aggregate metrics. Design
+in [DESIGN.md §17](DESIGN.md), sequenced as R1–R5 in §14. **R1 and R2 are
+shipped and rig-verified**: `inspect`, `recon schema`, `recon keys`, `recon rows`
+across Postgres, MySQL and ClickHouse, all three executed against live servers.
+The canonical rendering of §17.4 is cross-checked against Python, not only
+against the engines — and it cost three bugs to get right, so treat the
+still-unexecuted parts (metrics, file endpoints) the same way. Recon's false
+positives are worse than its false negatives: a phantom difference teaches the
+operator to ignore the tool, after which it is worse than absent. DESIGN §15
+risk 7.
+
 Full architecture: [DESIGN.md](DESIGN.md). Research behind it:
 [docs/research/](docs/research/). Design Q&A log: [docs/qa/](docs/qa/).
 
@@ -35,7 +49,26 @@ lightbytes run           stream CDC; /metrics + /healthz on 127.0.0.1:7644
 lightbytes resync        rebuild one table into a shadow and swap it in, pipeline live
 lightbytes status        slot health, watermark, lag
 lightbytes doctor        findings with remediation; exit code by severity
+lightbytes inspect       one relation's schema (--side, --list, --json)
+lightbytes recon schema  compare two schemas (differences only; --all for the rest)
+lightbytes recon keys    membership by key, merge-joined in constant memory
+lightbytes recon rows    whole rows by digest (--explain names the columns)
+                         --out FILE writes every difference; --max-diffs only bounds
+                         what is printed, never what is written
+lightbytes recon metrics count/distinct/nulls/sum/min/max, plus declared queries
+
+Endpoints: postgres, mysql, clickhouse, csv/tsv built in, plus parquet, json,
+xlsx and **iceberg** when `libduckdb` can be `dlopen`'d. An `[sink.iceberg]`
+pipeline reconciles with no extra config: the bucket, prefix, namespace, table,
+endpoint and credentials all come from the sink block. A file has no types and no key concept,
+so it adopts the other side's — `parquet:///data/orders.parquet` against a table
+Just Works, and the report says what was adopted. `--keyless` compares as
+multisets; file and keyless sorts spill to disk rather than being held in memory.
+`--emit-repair-sql` prints statements and never runs them (invariant 6).
 ```
+
+`inspect` and `recon schema` take `--left`/`--right` URIs and need no config file
+at all; with one, they default to the pipeline's source and sink.
 
 Per-milestone status lives in DESIGN.md §14 — keep it honest when you ship.
 
@@ -77,7 +110,7 @@ regressed rather than that the check is optional.
 
 Two tiers, and both matter:
 
-- **Unit** (`tests/`, ~204 cases) — a dependency-free harness in `lb_test.hpp`.
+- **Unit** (`tests/`, ~374 cases) — a dependency-free harness in `lb_test.hpp`.
   `LB_TEST(name)` registers, `LB_CHECK(expr)` asserts.
 - **Integration rigs** (`tests/integration/*.sh`) — real Postgres in Docker.
   These are where the real bugs have been found; every bug fixed so far came
@@ -89,7 +122,7 @@ Two tiers, and both matter:
   put loop-ordering assertions here and end-to-end equality in a rig.
 
 ```sh
-for r in check cdc snapshot ddl heartbeat resync invalidation upgrade s3 clickhouse; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
+for r in check cdc snapshot ddl heartbeat resync invalidation upgrade s3 clickhouse recon_schema recon_data recon_canonical; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
 PG_VERSION=13 tests/integration/run_cdc_rig.sh ./build/lightbytes   # oldest supported
 for r in cdc snapshot purge resync; do tests/integration/run_mysql_${r}_rig.sh ./build/lightbytes; done
 ```
@@ -222,6 +255,17 @@ that the kill actually interrupted something.
   invariant 2 used as a synchronisation primitive. Take the table lock FIRST
   though: an apply transaction already in flight holds the table and is on its
   way to the row, so grabbing the row first deadlocks against it.
+- **A resync's sink drops most of the stream, and the position it records for the
+  dropped part must still be in the source's own space.** `PostgresSink::apply`
+  has a path for "this apply group contains nothing of mine" — reached almost
+  only during a resync, where every published relation arrives and all but one
+  are filtered out. It recorded a bare `Position::pg(stream_watermark)` whatever
+  the source was, so a MySQL resync tried to write a `pg_lsn` over a
+  `mysql_binlog` watermark and the kind guard killed the catch-up. It needs the
+  live pipeline to touch *another* table inside the catch-up window, so it fires
+  on a loaded CI runner and not on a laptop; the rig now forces the condition
+  with a writer that touches only the unresynced table. Third instance of the
+  same root cause — a position is a number *plus the space it lives in*.
 - **Never compare positions of different kinds, and never store one where another is
   expected.** A MySQL binlog ordinal written into `apply_progress.last_applied_commit_lsn`
   reads back as a Postgres LSN, and the sink's replay guard then drops every row whose
@@ -305,6 +349,23 @@ that the kill actually interrupted something.
   will fight. Postgres has no equivalent because slot names distinguish the streams.
 - **MySQL `TIME` is a signed duration, not a time of day.** −838:59:59 to 838:59:59, so it
   maps to `interval`; Postgres `time` rejects both the sign and anything past 24 hours.
+- **`logical_type_from_pg` answers precision 0 for every temporal type, and that
+  is not the same as zero fractional digits.** It is correct for the sinks it was
+  written for, which render `timestamp` with no precision at all. Anything that
+  *compares* precisions has to refine it from the typmod first (typmod is the fsp
+  directly; -1 means Postgres' default of 6) — reading the 0 literally made a
+  microsecond `timestamptz` against a MySQL `TIMESTAMP(3)` report **widening**
+  when three digits are being dropped. An inverted verdict that reads as
+  reasonable. `recon/endpoint_postgres.cpp` refines it locally rather than
+  changing `pg_types`, whose answer three sinks depend on for DDL.
+- **A MySQL collation name contains a charset; a Postgres one does not.** MySQL
+  names collations `<charset>_<rest>`, so `latin1_bin` really does tell you the
+  bytes. Postgres names *locales* — `en_US.utf8` — and splitting that on the
+  underscore yields `en`, which compares unequal to `utf8mb4` and made every
+  ordinary cross-engine text key emit a false charset warning. Encoding is a
+  database-wide property in Postgres, not a column one. For a reconciliation
+  tool this class of bug is the worst kind: a false positive trains the operator
+  to ignore the tool, after which it is worse than absent.
 - **`information_schema` reports `NUMERIC_SCALE` as NULL for temporal columns.** The
   fractional-second precision is in `DATETIME_PRECISION`. Reading it from `scale` silently
   gives 0, and the snapshot then copies every `DATETIME(3)` as whole seconds while CDC

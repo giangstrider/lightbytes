@@ -236,7 +236,88 @@ std::expected<Config, Error> Config::load(const std::string& path) {
     }
   }
 
+  if (const auto* rc = root.get_as<toml::table>("recon")) {
+    const auto endpoint = [](const toml::table& t) {
+      ReconEndpointConfig e;
+      e.kind = get_string(t, "kind");
+      e.dsn = get_string(t, "dsn");
+      e.host = get_string(t, "host");
+      if (const auto p = t["port"].value<std::int64_t>()) {
+        e.port = static_cast<std::uint16_t>(*p);
+      }
+      e.user = get_string(t, "user");
+      e.password = get_string(t, "password");
+      e.database = get_string(t, "database");
+      e.url = get_string(t, "url");
+      e.path = get_string(t, "path");
+      if (auto v = get_string(t, "tls"); !v.empty()) e.tls = v;
+      e.tls_ca_file = get_string(t, "tls_ca_file");
+      e.schema = get_string(t, "schema");
+      return e;
+    };
+    if (const auto* l = rc->get_as<toml::table>("left")) cfg.recon.left = endpoint(*l);
+    if (const auto* r = rc->get_as<toml::table>("right")) cfg.recon.right = endpoint(*r);
+    if (const auto v = (*rc)["case_sensitive"].value<bool>()) cfg.recon.case_sensitive = *v;
+    if (const auto v = (*rc)["json_as_text"].value<bool>()) cfg.recon.json_as_text = *v;
+    if (const auto* arr = rc->get_as<toml::array>("metric")) {
+      for (const auto& node : *arr) {
+        const auto* t = node.as_table();
+        if (t == nullptr) continue;
+        ReconMetricConfig m;
+        m.name = get_string(*t, "name");
+        m.left = get_string(*t, "left");
+        m.right = get_string(*t, "right");
+        if (auto v = get_string(*t, "compare"); !v.empty()) m.compare = v;
+        cfg.recon.metrics.push_back(std::move(m));
+      }
+    }
+    // `[[recon.table]]` — an array of tables, one per relation pair.
+    if (const auto* arr = rc->get_as<toml::array>("table")) {
+      for (const auto& node : *arr) {
+        const auto* t = node.as_table();
+        if (t == nullptr) continue;
+        ReconTableConfig rt;
+        rt.left = get_string(*t, "left");
+        rt.right = get_string(*t, "right");
+        rt.key = get_string_array(*t, "key");
+        rt.exclude_columns = get_string_array(*t, "exclude_columns");
+        rt.float_tolerance = get_string(*t, "float_tolerance");
+        rt.where = get_string(*t, "where");
+        cfg.recon.tables.push_back(std::move(rt));
+      }
+    }
+  }
+
   return cfg;
+}
+
+std::vector<std::pair<std::string_view, bool>> Config::sink_table() const {
+  // THE list. Add a sink to the struct and add it here; forget, and `validate()`
+  // counts zero and the pipeline refuses to start on the next run rather than
+  // some other caller quietly not knowing the sink exists.
+  return {
+      {"postgres", sink_postgres.has_value()},
+      {"snowflake", sink_snowflake.has_value()},
+      {"s3", sink_s3.has_value()},
+      {"clickhouse", sink_clickhouse.has_value()},
+      {"bigquery", sink_bigquery.has_value()},
+      {"databricks", sink_databricks.has_value()},
+      {"iceberg", sink_iceberg.has_value()},
+  };
+}
+
+std::string_view Config::configured_sink() const {
+  for (const auto& [name, present] : sink_table()) {
+    if (present) return name;
+  }
+  return {};
+}
+
+const ReconTableConfig* ReconConfig::find(std::string_view table) const {
+  for (const auto& t : tables) {
+    if (t.left == table || (!t.right.empty() && t.right == table)) return &t;
+  }
+  return nullptr;
 }
 
 std::expected<void, Error> Config::validate() const {
@@ -295,13 +376,11 @@ std::expected<void, Error> Config::validate() const {
   // it finds, so two configured sinks would mean one of them is silently ignored — and the
   // operator would see a pipeline that appears to work while writing nowhere they looked.
   {
-    const int configured = static_cast<int>(sink_postgres.has_value()) +
-                           static_cast<int>(sink_s3.has_value()) +
-                           static_cast<int>(sink_clickhouse.has_value()) +
-                           static_cast<int>(sink_bigquery.has_value()) +
-                           static_cast<int>(sink_databricks.has_value()) +
-                           static_cast<int>(sink_iceberg.has_value()) +
-                           static_cast<int>(sink_snowflake.has_value());
+    int configured = 0;
+    for (const auto& [name, present] : sink_table()) {
+      (void)name;
+      configured += static_cast<int>(present);
+    }
     if (configured > 1) {
       return fail("more than one sink is configured; exactly one is applied and the others "
                   "would be silently ignored. Remove all but one [sink.*] table");

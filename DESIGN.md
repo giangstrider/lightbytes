@@ -384,7 +384,6 @@ Deliberately deferred past v1: hand-rolled wire protocol (one memcpy vs the wals
 4. **Snowpipe Streaming high-performance API youth** (GA Sep 2025) — file mode is the default precisely so streaming can mature as opt-in.
 5. **Scope vs small team** — mitigated by Postgres-sink-first sequencing; Snowflake ships one milestone later on the same batch/watermark machinery.
 6. **The drain controller is new complexity** — adaptive feedback loops can oscillate or mask sizing bugs. Mitigations: few inputs (slot lag, ring occupancy, commit latency), monotonic knob maps with hysteresis, every active knob value exported as a metric, and a `--static-sizing` escape hatch that pins tail values.
- (§17.4). Pushdown digests make correctness depend on five engines rendering a value to identical text; one wrong rule reports drift on a healthy pipeline, and an alert that cries wolf gets muted, after which the tool is worse than absent. Mitigations: the canonicalisation is verified differentially against Python rather than against itself, `not_comparable` is a first-class verdict rather than a best effort, floats are excluded unless a tolerance is set, and lag is classified apart from drift by construction.
 
 ## 16. Key references
 
@@ -396,4 +395,3 @@ Deliberately deferred past v1: hand-rolled wire protocol (one memcpy vs the wals
 - Supermetal CDC benchmark: https://www.supermetal.io/blog/cdc-benchmark-supermetal-debezium-flink
 - Snowflake: snowpipe-streaming-high-performance REST docs · data-load-snowpipe-billing (0.0037 credits/GB model, Dec 2025)
 - Postgres bulk ingest: https://www.tigerdata.com/blog/benchmarking-postgresql-batch-ingest
- `pt-table-checksum` / `pt-table-sync` (chunked checksums, replica-side verification) · `data-diff` (Datafold; bisection over key ranges) · Cassandra Merkle-tree repair · Great Expectations (assertion framing, not diffing)

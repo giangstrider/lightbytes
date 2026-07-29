@@ -307,3 +307,46 @@ LB_TEST(recon_iceberg_addressing_follows_the_sink_setting) {
   LB_CHECK(spec.has_value());
   LB_CHECK(!spec->path_style);
 }
+
+LB_TEST(recon_names_a_sink_it_cannot_read_instead_of_denying_one_exists) {
+  // The defect this replaces: `from_sink` was a chain of `if (cfg.sink_X)` and a
+  // trailing "no sink is configured to reconcile against". Add a sink to Config
+  // and forget that chain, and a pipeline with a perfectly good sink is told it
+  // has none — which sends the reader to their config file instead of to the gap.
+  lb::Config cfg;
+  cfg.sink_s3 = lb::SinkS3{};
+  auto spec = lb::recon::EndpointSpec::from_sink(cfg);
+  LB_CHECK(!spec.has_value());
+  LB_CHECK(spec.error().message.find("'s3'") != std::string::npos);
+  LB_CHECK(spec.error().message.find("no sink is configured") == std::string::npos);
+}
+
+LB_TEST(recon_still_says_none_when_there_genuinely_is_none) {
+  lb::Config cfg;
+  auto spec = lb::recon::EndpointSpec::from_sink(cfg);
+  LB_CHECK(!spec.has_value());
+  LB_CHECK(spec.error().message.find("no sink is configured") != std::string::npos);
+}
+
+LB_TEST(config_sink_table_covers_every_sink_the_struct_can_hold) {
+  // One enumeration, shared by `validate()`'s "exactly one sink" count and by
+  // recon. A sink present in the struct and absent from the list makes the count
+  // read zero, so `validate()` refuses to start — loud, on the next run, instead
+  // of a second caller quietly not knowing the sink exists.
+  lb::Config cfg;
+  const auto names = cfg.sink_table();
+  LB_CHECK(names.size() == 7);
+  for (const auto& [name, present] : names) {
+    LB_CHECK(!name.empty());
+    LB_CHECK(!present);  // nothing configured on a default Config
+  }
+  LB_CHECK(cfg.configured_sink().empty());
+
+  // Each one, in turn, must be the one reported.
+  lb::Config a; a.sink_iceberg = lb::SinkIceberg{};
+  LB_CHECK(a.configured_sink() == "iceberg");
+  lb::Config b; b.sink_clickhouse = lb::SinkClickHouse{};
+  LB_CHECK(b.configured_sink() == "clickhouse");
+  lb::Config c; c.sink_postgres = lb::SinkPostgres{};
+  LB_CHECK(c.configured_sink() == "postgres");
+}

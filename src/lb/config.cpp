@@ -291,6 +291,28 @@ std::expected<Config, Error> Config::load(const std::string& path) {
   return cfg;
 }
 
+std::vector<std::pair<std::string_view, bool>> Config::sink_table() const {
+  // THE list. Add a sink to the struct and add it here; forget, and `validate()`
+  // counts zero and the pipeline refuses to start on the next run rather than
+  // some other caller quietly not knowing the sink exists.
+  return {
+      {"postgres", sink_postgres.has_value()},
+      {"snowflake", sink_snowflake.has_value()},
+      {"s3", sink_s3.has_value()},
+      {"clickhouse", sink_clickhouse.has_value()},
+      {"bigquery", sink_bigquery.has_value()},
+      {"databricks", sink_databricks.has_value()},
+      {"iceberg", sink_iceberg.has_value()},
+  };
+}
+
+std::string_view Config::configured_sink() const {
+  for (const auto& [name, present] : sink_table()) {
+    if (present) return name;
+  }
+  return {};
+}
+
 const ReconTableConfig* ReconConfig::find(std::string_view table) const {
   for (const auto& t : tables) {
     if (t.left == table || (!t.right.empty() && t.right == table)) return &t;
@@ -354,13 +376,11 @@ std::expected<void, Error> Config::validate() const {
   // it finds, so two configured sinks would mean one of them is silently ignored — and the
   // operator would see a pipeline that appears to work while writing nowhere they looked.
   {
-    const int configured = static_cast<int>(sink_postgres.has_value()) +
-                           static_cast<int>(sink_s3.has_value()) +
-                           static_cast<int>(sink_clickhouse.has_value()) +
-                           static_cast<int>(sink_bigquery.has_value()) +
-                           static_cast<int>(sink_databricks.has_value()) +
-                           static_cast<int>(sink_iceberg.has_value()) +
-                           static_cast<int>(sink_snowflake.has_value());
+    int configured = 0;
+    for (const auto& [name, present] : sink_table()) {
+      (void)name;
+      configured += static_cast<int>(present);
+    }
     if (configured > 1) {
       return fail("more than one sink is configured; exactly one is applied and the others "
                   "would be silently ignored. Remove all but one [sink.*] table");

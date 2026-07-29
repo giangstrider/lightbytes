@@ -120,11 +120,26 @@ std::expected<EndpointSpec, Error> EndpointSpec::from_sink(const Config& cfg) {
     s.default_ns = i.namespace_;
     return s;
   }
-  if (cfg.sink_s3) return std::unexpected(unsupported(EndpointKind::s3, "R4"));
-  if (cfg.sink_snowflake) return std::unexpected(unsupported(EndpointKind::snowflake, "R5"));
-  if (cfg.sink_bigquery) return std::unexpected(unsupported(EndpointKind::bigquery, "R5"));
-  if (cfg.sink_databricks) return std::unexpected(unsupported(EndpointKind::databricks, "R5"));
-  return std::unexpected(Error{ErrorClass::config, "no sink is configured to reconcile against"});
+  // Anything past here is a sink recon cannot read yet. The message has to say
+  // WHICH — "no sink is configured" for a pipeline that plainly has one sends the
+  // reader to their config file instead of to the gap, and it is what this said
+  // for Iceberg until Iceberg was added above.
+  //
+  // `configured_sink()` walks the one shared enumeration in `Config`, so a sink
+  // added there and not handled here still reports itself accurately rather than
+  // vanishing.
+  const std::string_view name = cfg.configured_sink();
+  if (name.empty()) {
+    return std::unexpected(Error{ErrorClass::config, "no sink is configured to reconcile against"});
+  }
+  const auto kind = endpoint_kind_from_string(name);
+  return std::unexpected(Error{
+      ErrorClass::config,
+      "the configured sink is '" + std::string(name) +
+          "', which recon cannot read back yet" +
+          (kind ? "" : " (and has no endpoint kind at all)") +
+          ". Point --right at it directly if it is reachable another way, or exclude "
+          "this pipeline from reconciliation"});
 }
 
 std::expected<std::pair<EndpointSpec, QualifiedName>, Error> EndpointSpec::parse_uri(

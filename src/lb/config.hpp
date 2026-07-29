@@ -290,6 +290,20 @@ struct Config {
   // at least one sink, parsable memory limit, known snowflake mode.
   std::expected<void, Error> validate() const;
 
+  // Every sink this Config can hold, as (name, configured), in one list.
+  //
+  // There is exactly one enumeration of the sinks and everything that has to walk
+  // them uses it — the "exactly one sink" validation, and recon's endpoint
+  // resolution. That is the point: a sink added to this struct and not to the
+  // list makes `validate()` refuse to start, loudly, on the next run. Two
+  // separate lists is how recon came to answer "no sink is configured to
+  // reconcile against" for a pipeline that plainly had one.
+  std::vector<std::pair<std::string_view, bool>> sink_table() const;
+
+  // The name of the one configured sink, or "" when none is. Never guesses when
+  // several are set — `validate()` refuses that case before anyone can ask.
+  std::string_view configured_sink() const;
+
   // The single identity everything in the destination is keyed by. Defaults to
   // the slot name so existing progress rows keep matching.
   const std::string& pipeline_id() const {

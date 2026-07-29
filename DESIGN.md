@@ -393,6 +393,19 @@ on a healthy pipeline, which is the failure mode that gets a tool muted.
 | **R4** | 🟧 partial | **CSV/TSV shipped.** RFC 4180 read by record rather than by line (a quoted field holds the record separator), NULL distinguished from the empty string by whether the field was quoted — which is exactly how Postgres' own export writes them — and schema adoption, because a CSV has no types and inferring them is how `00123` comes to be compared against `123`. Verified by exporting a Postgres table to CSV and requiring the table and its own export to compare identical, which is what holds the second (C++) implementation of §17.4 to the first (SQL) one. `--keyless` compares as multisets, ordering by the row digest itself, and both it and the file endpoints sort through an **external merge sort** that spills to `$TMPDIR` — peak memory is the budget, not the input. **Parquet, JSON/NDJSON and xlsx arrive via R5's DuckDB reader** rather than a hand-rolled decoder; a native Parquet reader is still worth building for the static musl artifact, which cannot `dlopen` (see §17.8) |
 | **R5** | ✅ shipped (dynamic builds) | DuckDB `dlopen`'d through its stable C API — it brings Parquet, JSON/NDJSON, xlsx **and Iceberg**, the last reading the table the Iceberg sink itself wrote, credentials and endpoint taken from the `[sink.iceberg]` block so a configured pipeline reconciles with no extra setup — — ~200 lines of function-pointer loading, no build-time or CI dependency, one artifact per platform. It brings Parquet, JSON/NDJSON and xlsx. **DuckDB is a reader, not a compute engine**: every value is cast to VARCHAR in SQL and the canonicalisation, digest and sort all happen locally through the same `local_scan` the CSV reader uses, so no fourth SQL dialect had to be written or verified. `--emit-repair-sql` prints statements and never runs them. Rig-verified against Parquet on macOS with DuckDB 1.5.5, including that the built-in and DuckDB CSV readers agree on the same file. **Still unverified: static-musl linkage** — and a static binary cannot `dlopen` at all, so that artifact keeps only the built-in csv/tsv reader |
 
+### Control plane (decided 2026-07-28)
+
+An operator surface for a machine running more than one thing at a time. Design
+in §18. One verb, `serve`, and two clients of the API it exposes.
+
+| Phase | Status | Content |
+|---|---|---|
+| **C1** | ✅ shipped | The admin listener grown into a real HTTP server: methods, query strings, bodies read to completion across packets and bounded, handler-chosen status and content type, per-connection timeouts, `FD_CLOEXEC` so a spawned job cannot inherit the socket, and constant-time token comparison. It had **no tests at all** before; it has 25. `/metrics` and `/healthz` are byte-identical, which the rig asserts |
+| **C2** | ✅ shipped | The job supervisor: `posix_spawn` into its own process group, output pumped off both pipes and line-capped into the store, `waitpid(WNOHANG)` reaping from the loop rather than a `SIGCHLD` handler (a SQLite lock taken from a signal handler is a deadlock waiting for a quiet afternoon), SIGTERM-then-SIGKILL with the escalation sent to the group, a bounded drain so a grandchild holding the pipe cannot leave a dead job displayed as running, and `(pid, start_tick)` adoption so a reused pid is never mistaken for a job |
+| **C3** | ✅ shipped | The API of §18.5, `serve`, and the `jobs`/`start`/`stop`/`pipelines` CLI clients. `run_control_rig.sh` covers 13 phases against a live PG17, including both kill directions. Exit code **23 `control_unreachable`** appended to the taxonomy: nothing is wrong with the pipeline, there is simply no `serve` listening |
+| **C4** | ✅ shipped | The dashboard: one HTML file, vanilla JS, no npm and no CDN, embedded into the binary by a CMake step so there is no "install the web assets" phase. **Asserted, not looked at** — see `docs/STATUS.md` |
+| **C5** | ⬜ not started | The control rig across PG 13–16 and against a MySQL source; a browser pass over the dashboard; `--emit-repair-sql` and recon findings rendered as a table rather than raw JSON |
+
 Warehouse endpoints (Snowflake, BigQuery, Databricks) inherit the EXPERIMENTAL
 banner their sinks carry — a recon endpoint against an account nobody has is no
 more verified than a sink against it.
@@ -913,4 +926,133 @@ project's record is that claims of that shape are wrong until executed. So:
    against the resulting Parquet. This uses the tool against its own output and
    would have caught the `session_token` and `_LB_UNCHANGED` classes of bug from
    the outside.
+
+## 18. The control plane
+
+Every verb in §12 is a one-shot foreground process. `run` blocks until it is
+killed; `snapshot`, `resync` and `recon` block and exit. That is the right shape
+for a thing driven by systemd or a CI job, and the wrong shape for an operator
+watching two pipelines and a reconciliation at once: there is nothing long-lived
+to ask, and no record of what already ran.
+
+`lightbytes serve` is that missing piece. It is one more verb in the same binary.
+
+### 18.1 A supervisor is not an orchestrator
+
+The north star in §2 rules out clusters, brokers and orchestrators. This does not
+reintroduce one, and the distinction is worth being precise about, because
+"control plane" is exactly the phrase under which a scheduler usually arrives.
+
+What `serve` is: one process, on one machine, that starts the same commands an
+operator would have typed, on that machine, and remembers what happened. It has
+no notion of a second host, no scheduler, no leader election, no queue, no
+reconciliation loop over desired state. **It never starts a job on its own
+initiative** — not on a timer, not on failure, not on boot. Every job in its
+history was asked for by a human or an HTTP client, which is what makes the audit
+trail meaningful.
+
+What it is not: a replacement for systemd or Kubernetes. If a pipeline should
+come back after a reboot, that is still their job, and `lightbytes run` under a
+unit file remains the recommended production shape. `serve` is the
+single-machine, single-operator surface — `duckdb -ui`, not a control server for
+a fleet.
+
+### 18.2 One contract, two surfaces
+
+```
+lightbytes serve --state ./lightbytes.db --port 7644
+   │
+   ├── fork/exec  lightbytes run   --config …          (pid 101)
+   ├── fork/exec  lightbytes recon schema --table … --json  (pid 102)
+   ├── SQLite: pipelines, jobs, captured output, settings
+   └── HTTP :7644  /api/* + /metrics + /healthz + /  (dashboard)
+```
+
+The JSON API is the contract. The dashboard is a client of it, and so are the
+new CLI verbs — neither surface can do something the other cannot, and it is the
+API the rigs exercise, never the HTML. A dashboard that reached past the API into
+the store would be a second implementation of every rule in it.
+
+### 18.3 Jobs are child processes
+
+Not threads. Three reasons, in order of weight:
+
+1. **Blast radius.** A pipeline that aborts, exhausts its memory budget or is
+   SIGKILLed must not take the control plane down with it. In-process, the
+   dashboard dies exactly when it is most needed.
+2. **It reuses the recovery path that is already proven.** Invariant 5 makes
+   recovery the startup path, and the CDC rigs hard-kill the pipeline five times
+   per run. Supervising processes inherits all of that; supervising threads would
+   need a second, unexercised story for partial failure.
+3. **The dashboard runs the command an operator would have typed.** That is the
+   only durable way to stop the two surfaces drifting apart.
+
+The cost is pid plumbing, and one specific hazard it brings:
+
+> **A pid does not identify a process.** Pids are reused, and after a reboot they
+> are reused from the beginning. A supervisor that restarts and re-adopts every
+> stored pid will eventually list a stranger's process as a running job and offer
+> a button that kills it. Every job therefore stores `(pid, start_tick)` — the
+> OS's own start time for that pid — and both must match before it is adopted.
+
+On restart, `serve` reconciles: a job whose pair still matches is adopted for
+**observation only** (it was reparented to init when the previous supervisor
+died, so `waitpid` can never reap it and its exit status is gone); everything
+else becomes `orphaned`, which is the honest state — not succeeded, not failed,
+but "ran, and nobody was left to see how it ended".
+
+### 18.4 State: SQLite, and nothing authoritative in it
+
+§13 admits SQLite as "scratch state, non-authoritative only", and the control
+plane is the first thing to use it. The condition is absolute: **no watermark, no
+position, no slot state, no partition ledger, ever.** Invariant 1 makes the
+destination the sole authority on what has durably been applied, so every
+replication fact the dashboard renders is read live, on the request that renders
+it. Delete the file and you lose history and registrations; you do not lose
+correctness.
+
+The temptation this refuses is caching a position to make the page quicker. A
+stale watermark is worse than no watermark, because it is a number a human can
+read and believe.
+
+It is not vendored. The reason to vendor would have been the static build, and
+that reason was measured rather than assumed: Alpine's `sqlite-static` ships
+`libsqlite3.a` and the macOS SDK carries libsqlite3 outright. Taking ~10 MB of
+amalgamation on an untested "the distro probably lacks it" is precisely the
+mistake that parked `static-musl` for a milestone.
+
+### 18.5 Surface
+
+```
+GET    /api/pipelines                  list, with last job summary
+POST   /api/pipelines                  register (config path, or inline TOML)
+GET    /api/pipelines/{id}/status      live status() — lag, watermark, slot health
+GET    /api/pipelines/{id}/check       live preflights
+POST   /api/pipelines/{id}/jobs        {verb: run|snapshot|resync|check|recon, args}
+GET    /api/jobs?state=&pipeline=      history
+GET    /api/jobs/{id}                  one job
+GET    /api/jobs/{id}/log?from=<seq>   incremental tail
+POST   /api/jobs/{id}/stop             SIGTERM, then SIGKILL after a grace period
+GET    /api/settings · PUT /api/settings
+```
+
+`/metrics` and `/healthz` keep their existing behaviour byte for byte: they are
+a shipped Prometheus contract, and this listener is the one serving them.
+
+Reconciliation is just another verb. `serve` spawns `lightbytes recon schema
+--table … --json` and stores the result beside the job, so the control plane
+links against no recon internals. Exit codes 21 and 22 are recorded distinctly,
+because §17.9 is explicit that "found differences" and "could not tell you" are
+different alerts.
+
+### 18.6 Exposure
+
+This API starts processes, so the default is the strict one: **loopback only.**
+Binding anywhere else is refused unless a token is set, and with a token every
+`/api/*` request must carry it. No endpoint accepts a shell string — the verb is
+an enum and its arguments are typed — and there is no shell anywhere in the spawn
+path, so nothing here can be made to mean something else by quoting.
+
+`/healthz` stays unauthenticated, because a health check that needs a credential
+is a health check that fails for the wrong reason.
 - SIMD: github.com/google/highway · simdjson.org · lemire.me (UTF-8, number parsing, integer decoding) · rigtorp.se/ringbuffer

@@ -113,6 +113,12 @@ jobs:
       - name: Recon canonical rig — three engines and Python must agree (postgres:17 only)
         if: matrix.pg == 17
         run: tests/integration/run_recon_canonical_rig.sh ./build/lightbytes
+      # Runs across the whole matrix rather than on 17 only: `serve` spawns verbs
+      # and reads their exit codes, so nothing in it *should* be version-specific
+      # — which is an argument, and the matrix is the evidence.
+      - name: Control rig — serve, supervise, kill both directions (postgres:${{ matrix.pg }})
+        run: PG_VERSION=${{ matrix.pg }} tests/integration/run_control_rig.sh ./build/lightbytes
+
       # Needs real history to check out the previous revision from, so it cannot
       # run on the default shallow clone.
       - name: Fetch history for the upgrade rig
@@ -266,7 +272,8 @@ jobs:
             apk add --no-cache build-base cmake git pkgconf linux-headers \
               libpq-dev postgresql16-dev openssl-dev openssl-libs-static zlib-static \
               curl-dev curl-static zstd-dev zstd-static nghttp2-static brotli-static \
-              c-ares-static libidn2-static libunistring-static libpsl-static
+              c-ares-static libidn2-static libunistring-static libpsl-static \
+              sqlite-dev sqlite-static
             cmake -B build-static -DCMAKE_BUILD_TYPE=Release -DLB_STATIC=ON
             cmake --build build-static -j
             ./build-static/lightbytes_tests

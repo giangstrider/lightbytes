@@ -62,12 +62,52 @@ find_package(PostgreSQL REQUIRED)
 # zstd: Homebrew keeps it keg-only on macOS, so search its prefix explicitly.
 find_package(OpenSSL REQUIRED)
 find_package(CURL REQUIRED)
+# Control-plane state only (DESIGN §13: "scratch state, non-authoritative
+# only"). Not vendored, because the reason to vendor would have been the static
+# build and that reason was measured away: Alpine's `sqlite-static` ships
+# libsqlite3.a (1.98 MB) and the macOS SDK carries libsqlite3 outright. Taking
+# the amalgamation on an untested "the distro probably lacks it" is the exact
+# mistake that parked static-musl for a milestone.
+find_package(SQLite3 REQUIRED)
+# The imported target was renamed: FindSQLite3 defined SQLite::SQLite3 up to
+# CMake 3.30 and SQLite3::SQLite3 after, keeping the old spelling as a
+# deprecated alias. Alpine 3.20 ships the older module and defines only the
+# former; macOS ships the newer and warns on it. Bind whichever exists rather
+# than picking one and breaking the other platform's build.
+if(TARGET SQLite3::SQLite3)
+  set(LB_SQLITE SQLite3::SQLite3)
+else()
+  set(LB_SQLITE SQLite::SQLite3)
+endif()
 find_library(ZSTD_LIB zstd REQUIRED HINTS /opt/homebrew/opt/zstd/lib /usr/local/opt/zstd/lib)
 find_path(ZSTD_INCLUDE zstd.h REQUIRED HINTS /opt/homebrew/opt/zstd/include /usr/local/opt/zstd/include)
+
+# The dashboard is compiled into the binary (DESIGN §18): no npm, no CDN, no
+# "install the web assets" step. The custom command regenerates the header only
+# when the HTML actually changes.
+set(LB_DASHBOARD_HEADER ${CMAKE_BINARY_DIR}/generated/lb/control/assets.hpp)
+add_custom_command(
+  OUTPUT ${LB_DASHBOARD_HEADER}
+  COMMAND ${CMAKE_COMMAND}
+          -DLB_ASSET_IN=${CMAKE_SOURCE_DIR}/src/lb/control/dashboard.html
+          -DLB_ASSET_OUT=${LB_DASHBOARD_HEADER}
+          -DLB_ASSET_NAME=dashboard.html
+          -DLB_ASSET_SYMBOL=kDashboardHtml
+          -P ${CMAKE_SOURCE_DIR}/cmake/embed_asset.cmake
+  DEPENDS src/lb/control/dashboard.html cmake/embed_asset.cmake
+  COMMENT "Embedding dashboard.html"
+  VERBATIM
+)
+add_custom_target(lb_dashboard_asset DEPENDS ${LB_DASHBOARD_HEADER})
 
 add_library(lb_core
   src/lb/check.cpp
   src/lb/config.cpp
+  src/lb/control/api.cpp
+  src/lb/control/client.cpp
+  src/lb/control/serve.cpp
+  src/lb/control/store.cpp
+  src/lb/control/supervisor.cpp
   src/lb/metrics.cpp
   src/lb/batch.cpp
   src/lb/drain.cpp
@@ -149,8 +189,9 @@ add_library(lb_core
   src/lb/pgoutput/frame.cpp
   src/lb/pgoutput/parser.cpp
 )
-target_include_directories(lb_core PUBLIC src)
-target_link_libraries(lb_core PUBLIC tomlplusplus::tomlplusplus PostgreSQL::PostgreSQL ${ZSTD_LIB} OpenSSL::Crypto OpenSSL::SSL CURL::libcurl)
+add_dependencies(lb_core lb_dashboard_asset)
+target_include_directories(lb_core PUBLIC src ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(lb_core PUBLIC tomlplusplus::tomlplusplus PostgreSQL::PostgreSQL ${ZSTD_LIB} OpenSSL::Crypto OpenSSL::SSL CURL::libcurl ${LB_SQLITE})
 if(ZSTD_INCLUDE)
   target_include_directories(lb_core PUBLIC ${ZSTD_INCLUDE})
 endif()
@@ -219,6 +260,10 @@ if(LB_BUILD_TESTS)
     tests/test_recon_scan.cpp
     tests/test_recon_spill.cpp
     tests/test_recon_schema.cpp
+    tests/test_control_store.cpp
+    tests/test_control_supervisor.cpp
+    tests/test_http_server.cpp
+    tests/test_control_api.cpp
   )
   target_link_libraries(lightbytes_tests PRIVATE lb_core)
   add_test(NAME unit COMMAND lightbytes_tests)

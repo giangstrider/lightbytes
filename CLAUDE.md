@@ -56,6 +56,8 @@ lightbytes recon rows    whole rows by digest (--explain names the columns)
                          --out FILE writes every difference; --max-diffs only bounds
                          what is printed, never what is written
 lightbytes recon metrics count/distinct/nulls/sum/min/max, plus declared queries
+lightbytes serve         control plane: dashboard + JSON API on 127.0.0.1:7644
+lightbytes jobs|start|stop   CLI clients of that same API
 
 Endpoints: postgres, mysql, clickhouse, csv/tsv built in, plus parquet, json,
 xlsx and **iceberg** when `libduckdb` can be `dlopen`'d. An `[sink.iceberg]`
@@ -70,11 +72,21 @@ multisets; file and keyless sorts spill to disk rather than being held in memory
 `inspect` and `recon schema` take `--left`/`--right` URIs and need no config file
 at all; with one, they default to the pipeline's source and sink.
 
+**The control plane (DESIGN §18)** is one more verb, not a second product.
+`serve` supervises the other verbs as **child processes** — a pipeline that
+aborts must not take the dashboard with it, and hard-kill-then-resume is already
+the most exercised path here. The JSON API is the contract; the embedded
+dashboard and the new CLI verbs are equal clients of it, and it is the API the
+rig tests. Its SQLite state is **non-authoritative by rule**: no watermark, no
+position, no slot state, ever — every replication fact is read live from the
+destination on the request that renders it. Both axes are driven from it:
+ingestion *and* reconciliation are jobs of the same shape.
+
 Per-milestone status lives in DESIGN.md §14 — keep it honest when you ship.
 
 ## Build
 
-Needs CMake ≥ 3.25, a C++23 compiler, libpq, OpenSSL, libcurl, zstd.
+Needs CMake ≥ 3.25, a C++23 compiler, libpq, OpenSSL, libcurl, zstd, SQLite3.
 
 ```sh
 cmake -B build                    # macOS: -DPostgreSQL_ROOT=$(brew --prefix libpq)
@@ -84,8 +96,10 @@ ctest --test-dir build --output-on-failure
 
 Options: `-DLB_SANITIZE=address|thread`, `-DLB_FUZZ=ON`, `-DLB_STATIC=ON`.
 
-`-DLB_STATIC=ON` needs musl (Alpine); it produces a ~6 MB binary with no shared
-library dependencies. Nothing is vendored — every dependency has a static archive
+`-DLB_STATIC=ON` needs musl (Alpine); it produces an ~11 MB stripped binary with
+no shared library dependencies (measure Release + stripped — a default build is
+several times that, and comparing the wrong one against the < 50 MB target reads
+as a regression that is not there). Nothing is vendored — every dependency has a static archive
 in Alpine. CI builds it in a container and then runs rigs against it on the
 runner, because a fully static musl binary runs on glibc hosts too:
 
@@ -122,7 +136,7 @@ Two tiers, and both matter:
   put loop-ordering assertions here and end-to-end equality in a rig.
 
 ```sh
-for r in check cdc snapshot ddl heartbeat resync invalidation upgrade s3 clickhouse recon_schema recon_data recon_canonical; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
+for r in check cdc snapshot ddl heartbeat resync invalidation upgrade s3 clickhouse recon_schema recon_data recon_canonical control; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
 PG_VERSION=13 tests/integration/run_cdc_rig.sh ./build/lightbytes   # oldest supported
 for r in cdc snapshot purge resync; do tests/integration/run_mysql_${r}_rig.sh ./build/lightbytes; done
 ```
@@ -452,6 +466,38 @@ that the kill actually interrupted something.
   counts that stayed suspiciously constant while tests were being added. If the test count does
   not move after adding a test, check `ls -la build/Makefile` and the binary's mtime before
   debugging the test.
+- **A listening socket a child inherits keeps the port bound after the parent dies.**
+  `serve` spawns jobs, and without `FD_CLOEXEC` on the listen fd every one of them
+  held the control socket — so a killed-and-restarted `serve` could not rebind and
+  reported `Address already in use` while pointing at nothing an operator would think
+  to look at. `SO_REUSEADDR` does not help: the socket is not lingering, it is still
+  genuinely open in the child. Any fd created in a process that later `exec`s
+  something needs this, and the accepted connections need it too.
+- **A pipe reaches EOF when the *last* writer closes it, and children inherit stdout.**
+  So a grandchild outliving a job holds the job's pipe open, and a supervisor that
+  finalises only on EOF displays a dead job as running for as long as the grandchild
+  lives. This is reached by the ordinary stop path, not an exotic one: SIGTERM kills the
+  shell and the `sleep` it already started carries on holding the pipe. Draining after
+  the reap is therefore bounded (2s) rather than open-ended.
+- **A process signalled before it installs its handler dies of the default disposition.**
+  `posix_spawn` returns as soon as the child exists, which is well before a shell has run
+  `trap` or before `lightbytes run` reaches its `std::signal` calls. Any test that
+  signals a job must first wait for the job to *say* it is ready — waiting for the pid is
+  waiting for the wrong fact, and the resulting test passes or fails on scheduling while
+  appearing to prove something about escalation.
+- **`LB_CHECK` records and continues, so it does not guard the line after it.**
+  `LB_CHECK(v.size() == 2)` will not stop the next line reading `v[1]` of an empty
+  vector, and the segfault takes every later test's result with it — the binary exits 139
+  having reported nothing, so a test that correctly caught a bug reads as a broken
+  harness. Use **`LB_REQUIRE`** in front of anything you then dereference, index or
+  unwrap. The runner flushes each test's name before running it for the same reason:
+  without that, buffered output makes the crash appear several cases earlier than it is.
+- **SQLite is in the build now, and it is non-authoritative by rule.** Only the control
+  plane uses it (DESIGN §13, §18.4): no watermark, no position, no slot state, no
+  partition ledger — ever. It is not vendored, and that was measured rather than assumed:
+  Alpine's `sqlite-static` ships `libsqlite3.a`. Note the imported target was renamed —
+  `SQLite::SQLite3` up to CMake 3.30, `SQLite3::SQLite3` after — so `CMakeLists.txt` binds
+  whichever exists; hard-coding either one breaks Alpine or macOS.
 - **pgoutput's empty-transaction behaviour is version-dependent.** PG13/14 send
   Begin/Commit for a transaction with nothing published in it; PG15 started
   skipping them (and sends a keepalive instead). Anything that reasons about "the

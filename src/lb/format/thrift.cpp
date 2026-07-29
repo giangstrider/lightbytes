@@ -87,6 +87,22 @@ void ThriftWriter::list_binary(std::string_view value) {
 
 namespace {
 
+// A wire type whose value occupies no bytes at all. In compact Thrift a boolean
+// inside a container is carried by the element type itself, and kStop has no
+// payload by definition — so skipping one of these consumes nothing.
+//
+// That is what made a container count unbounded: a list or map declaring 10^10
+// zero-width elements spins the skip loop that many times without ever reading a
+// byte or hitting the end of the buffer. libFuzzer found it in eight bytes and
+// sat in `ThriftReader::skip` for 1796 seconds.
+bool zero_width(WireType t) {
+  return t == WireType::kStop || t == WireType::kBoolTrue || t == WireType::kBoolFalse;
+}
+
+std::unexpected<Error> malformed(const char* what) {
+  return std::unexpected(Error{ErrorClass::decode, std::string("malformed Thrift ") + what});
+}
+
 std::unexpected<Error> truncated(const char* what) {
   return std::unexpected(Error{ErrorClass::decode,
                                std::string("truncated Thrift ") + what +
@@ -233,6 +249,13 @@ std::expected<void, Error> ThriftReader::skip(WireType type) {
     case WireType::kSet: {
       auto h = read_list_header();
       if (!h) return std::unexpected(h.error());
+      // Skipping N zero-width elements is skipping nothing, whatever N says, so
+      // the loop is pure cost and an attacker picks N.
+      if (zero_width(h->elem_type)) return {};
+      // Every other element type consumes at least one byte, so a count larger
+      // than the bytes left cannot be honest. The footer is fully in memory, so
+      // this bound is exact rather than a heuristic.
+      if (h->count > in_.size() - at_) return malformed("list: more elements than bytes remain");
       for (std::size_t i = 0; i < h->count; ++i) {
         if (h->elem_type == WireType::kStruct) {
           struct_begin();
@@ -258,6 +281,10 @@ std::expected<void, Error> ThriftReader::skip(WireType type) {
       const auto kinds = static_cast<std::uint8_t>(in_[at_++]);
       const auto key_type = static_cast<WireType>((kinds & 0xF0) >> 4);
       const auto val_type = static_cast<WireType>(kinds & 0x0F);
+      // Same bound as a list, on the pair. This is the shape the fuzzer found:
+      // a huge count with key and value types that both consume nothing.
+      if (zero_width(key_type) && zero_width(val_type)) return {};
+      if (*n > in_.size() - at_) return malformed("map: more entries than bytes remain");
       for (std::uint64_t i = 0; i < *n; ++i) {
         if (auto r = skip(key_type); !r) return r;
         if (auto r = skip(val_type); !r) return r;

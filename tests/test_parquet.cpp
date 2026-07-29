@@ -1085,3 +1085,47 @@ LB_TEST(parquet_reader_will_not_allocate_from_a_number_in_the_file) {
     }
   }
 }
+
+// --- the fuzzer's timeout, pinned ---------------------------------------------
+
+LB_TEST(thrift_skip_terminates_on_an_enormous_container_count) {
+  // libFuzzer's exact reproducer from `fuzz_parquet`, which sat in
+  // `ThriftReader::skip` for 1796 seconds before CI killed the job.
+  //
+  // The bytes declare a container whose count is a five-byte varint and whose
+  // element types are ZERO-WIDTH — a boolean inside a container carries no
+  // payload in compact Thrift, and kStop has none by definition. Every iteration
+  // therefore read nothing, the buffer never ran out, and the loop ran until the
+  // count did.
+  //
+  // The property under test is that `skip` RETURNS. What it returns matters much
+  // less: these are not a real document and an error is the right answer. Timing
+  // it would make the test flaky, so the proof is simply that the next line runs.
+  {
+    const std::string bomb("\xbb\xff\xff\xff\xff\xff\x10\x20", 8);
+    lb::format::ThriftReader r(bomb);
+    (void)r.skip(lb::format::WireType::kMap);
+  }
+  // A map whose count is enormous and whose packed key/value byte says both are
+  // zero-width: 0x00 packs kStop/kStop.
+  {
+    const std::string bomb("\xff\xff\xff\xff\x0f\x00", 6);
+    lb::format::ThriftReader r(bomb);
+    LB_CHECK(r.skip(lb::format::WireType::kMap).has_value());
+  }
+  // The same shape as a list. 0xf1 is a long-form header: count follows as a
+  // varint, element type kBoolTrue — zero-width again.
+  {
+    const std::string bomb("\xf1\xff\xff\xff\xff\x0f", 6);
+    lb::format::ThriftReader r(bomb);
+    (void)r.skip(lb::format::WireType::kList);
+  }
+  // And a count that is merely large rather than zero-width: it must be refused
+  // as malformed, because a container cannot hold more elements than there are
+  // bytes left to hold them.
+  {
+    const std::string bomb("\xf8\xff\xff\xff\xff\x0f", 6);
+    lb::format::ThriftReader r(bomb);
+    LB_CHECK(!r.skip(lb::format::WireType::kList).has_value());
+  }
+}

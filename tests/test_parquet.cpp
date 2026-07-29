@@ -590,6 +590,13 @@ std::string run_python(const std::string& name, const std::string& script) {
     while (std::fgets(buf, sizeof(buf), pipe) != nullptr) output += buf;
     ::pclose(pipe);
   }
+  // Same rule as the Avro and Iceberg differentials: a module the venv lacks is an environment
+  // answer, not a wrong result. CI installs pyarrow and asserts it imports, so a skip there means
+  // the venv step regressed.
+  if (output.find("ModuleNotFoundError") != std::string::npos) {
+    std::printf("    SKIP: the verification venv is missing a module — %s", output.c_str());
+    return "SKIP";
+  }
   return output;
 }
 
@@ -642,6 +649,7 @@ LB_TEST(parquet_reader_reads_what_pyarrow_wrote) {
       "    use_dictionary=False, data_page_version='1.0', version='2.6')\n"
       "print('written')\n";
   const auto out = run_python("lb_mk_pa.py", script);
+  if (out == "SKIP") return;
   if (out.find("written") == std::string::npos) {
     std::printf("    pyarrow said: %s\n", out.c_str());
     LB_CHECK(false);
@@ -742,6 +750,7 @@ LB_TEST(parquet_reader_handles_pyarrow_row_groups_and_required_columns) {
       "  use_dictionary=False, compression='none')\n"
       "print('written')\n";
   const auto out = run_python("lb_mk_pa2.py", script);
+  if (out == "SKIP") return;
   if (out.find("written") == std::string::npos) {
     std::printf("    pyarrow said: %s\n", out.c_str());
     LB_CHECK(false);
@@ -849,6 +858,7 @@ LB_TEST(parquet_reader_refuses_real_files_it_cannot_decode_honestly) {
       "  d+'lb_bad_snappy.parquet', use_dictionary=False, compression='snappy')\n"
       "print('written')\n";
   const auto out = run_python("lb_mk_bad.py", script);
+  if (out == "SKIP") return;
   if (out.find("written") == std::string::npos) {
     std::printf("    pyarrow said: %s\n", out.c_str());
     LB_CHECK(false);

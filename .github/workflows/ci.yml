@@ -32,7 +32,18 @@ jobs:
       # it CI silently runs neither. They are the tests that hold the encoders to
       # an independent implementation rather than to our own expectations.
       - name: Verification venv
-        run: python3 -m venv /tmp/lbverify && /tmp/lbverify/bin/pip install -q pyarrow pyjwt cryptography
+        # Every differential in the unit suite runs through this venv: pyarrow reads the Parquet,
+        # fastavro the Avro, pyiceberg the Iceberg metadata and its bound encodings, pyjwt the JWTs.
+        # A module missing here makes those tests SKIP rather than fail, which is right for a
+        # developer machine and wrong for CI — so the next step asserts every one of them imports.
+        # Without that assertion the venv step could quietly stop installing something and the
+        # differentials would go decorative with a green tick.
+        run: >
+          python3 -m venv /tmp/lbverify &&
+          /tmp/lbverify/bin/pip install -q pyarrow pyjwt cryptography fastavro
+          "pyiceberg[pyarrow]"
+      - name: The differentials must not be able to skip in CI
+        run: /tmp/lbverify/bin/python -c "import pyarrow, fastavro, pyiceberg, jwt, cryptography"
       - name: Test
         run: ctest --test-dir build --output-on-failure
       - name: Smoke-test CLI

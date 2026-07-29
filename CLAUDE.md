@@ -60,12 +60,18 @@ runner, because a fully static musl binary runs on glibc hosts too:
 docker run --rm -v "$PWD":/src -w /src alpine:3.20 sh -c '...; cmake -B build-static -DLB_STATIC=ON; cmake --build build-static -j'
 ```
 
-Optional verification venv (enables the pyarrow/pyjwt cross-checks — tests
-*skip*, not fail, without it):
+Optional verification venv. Every differential in the unit suite runs through it — pyarrow
+reads the Parquet, fastavro the Avro, pyiceberg the Iceberg metadata and its bound
+encodings, pyjwt the JWTs. Tests *skip*, not fail, without it, and a missing **module**
+skips the same way a missing venv does:
 
 ```sh
-python3 -m venv /tmp/lbverify && /tmp/lbverify/bin/pip install pyarrow pyjwt cryptography
+python3 -m venv /tmp/lbverify && /tmp/lbverify/bin/pip install \
+  pyarrow pyjwt cryptography fastavro "pyiceberg[pyarrow]"
 ```
+
+CI installs all of them and then asserts they import, so a skip there means the venv step
+regressed rather than that the check is optional.
 
 ## Testing
 

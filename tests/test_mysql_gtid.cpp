@@ -79,7 +79,7 @@ LB_TEST(gtid_rendering_is_compact_and_reparses_to_the_same_set) {
 }
 
 LB_TEST(gtid_round_trips_through_its_text_form) {
-  for (const std::string text : {std::string(kA) + ":1-5",
+  for (const std::string& text : {std::string(kA) + ":1-5",
                                  std::string(kA) + ":1-5:8-9",
                                  std::string(kA) + ":7",
                                  std::string(kA) + ":1-5," + kB + ":2-3"}) {
@@ -113,7 +113,7 @@ LB_TEST(gtid_coalesces_so_equal_sets_compare_equal) {
 LB_TEST(gtid_rejects_malformed_input_rather_than_dropping_it) {
   // Silently ignoring a bad UUID would resume from a position missing a whole
   // source, which reads as "nothing to catch up on".
-  for (const std::string bad : {std::string("not-a-uuid:1-5"),
+  for (const std::string& bad : {std::string("not-a-uuid:1-5"),
                                 std::string(kA),                    // no intervals
                                 std::string(kA) + ":",              // empty intervals
                                 std::string(kA) + ":0",             // transactions start at 1

@@ -30,6 +30,7 @@ std::string_view to_string(EndpointKind kind) {
     case EndpointKind::csv: return "csv";
     case EndpointKind::parquet: return "parquet";
     case EndpointKind::duckdb: return "duckdb";
+    case EndpointKind::iceberg: return "iceberg";
   }
   return "?";
 }
@@ -46,6 +47,7 @@ std::optional<EndpointKind> endpoint_kind_from_string(std::string_view text) {
   if (text == "parquet") return EndpointKind::parquet;
   if (text == "json" || text == "ndjson" || text == "xlsx") return EndpointKind::duckdb;
   if (text == "duckdb") return EndpointKind::duckdb;
+  if (text == "iceberg") return EndpointKind::iceberg;
   return std::nullopt;
 }
 
@@ -100,6 +102,24 @@ std::expected<EndpointSpec, Error> EndpointSpec::from_sink(const Config& cfg) {
     s.default_ns = cfg.sink_clickhouse->database;
     return s;
   }
+  if (cfg.sink_iceberg) {
+    const auto& i = *cfg.sink_iceberg;
+    s.kind = EndpointKind::iceberg;
+    // The layout the sink writes: <prefix>/<namespace>/<table> in the bucket.
+    // Taken from the config's own accessor so the two cannot drift.
+    s.path = "s3://" + i.bucket + "/" + i.table_prefix();
+    s.region = i.region;
+    s.s3_endpoint = i.endpoint;
+    s.access_key_id = i.access_key_id;
+    s.secret_access_key = i.secret_access_key;
+    s.session_token = i.session_token;
+    // A custom endpoint is usually a bare host or IP, where a bucket-prefixed
+    // hostname does not resolve — the same reasoning the S3 sink's `addressing`
+    // setting encodes.
+    s.path_style = i.addressing == "path" || (i.addressing == "auto" && !i.endpoint.empty());
+    s.default_ns = i.namespace_;
+    return s;
+  }
   if (cfg.sink_s3) return std::unexpected(unsupported(EndpointKind::s3, "R4"));
   if (cfg.sink_snowflake) return std::unexpected(unsupported(EndpointKind::snowflake, "R5"));
   if (cfg.sink_bigquery) return std::unexpected(unsupported(EndpointKind::bigquery, "R5"));
@@ -137,6 +157,11 @@ std::expected<std::pair<EndpointSpec, QualifiedName>, Error> EndpointSpec::parse
   EndpointSpec s;
   s.kind = *kind;
 
+  if (*kind == EndpointKind::iceberg) {
+    // iceberg://bucket/prefix/ns/table — rewritten to the s3 URI DuckDB wants.
+    s.path = "s3://" + std::string(rest);
+    return std::make_pair(std::move(s), std::move(relation));
+  }
   if (*kind == EndpointKind::csv || *kind == EndpointKind::parquet ||
       *kind == EndpointKind::duckdb) {
     // csv:///data/orders.csv — the empty authority leaves a leading slash, which
@@ -206,6 +231,7 @@ std::expected<std::unique_ptr<IEndpoint>, Error> make_endpoint(const EndpointSpe
     // is DuckDB's, which needs a shared library.
     case EndpointKind::csv: return make_csv_endpoint(spec);
     case EndpointKind::parquet:
+    case EndpointKind::iceberg:
     case EndpointKind::duckdb: return make_duckdb_endpoint(spec);
     case EndpointKind::s3:
     case EndpointKind::snowflake:

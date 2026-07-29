@@ -66,4 +66,16 @@ class DuckDb {
 // Unknown extensions are refused by name rather than guessed at.
 std::expected<std::string, Error> duckdb_table_function(const std::string& path);
 
+// `iceberg_scan('<uri>')`. An Iceberg table is a directory of Parquet plus
+// metadata, so it is selected by the endpoint kind rather than by a file
+// extension.
+std::string duckdb_iceberg_scan(const std::string& uri);
+
+// The statements that make an object store reachable: LOAD httpfs, and a secret
+// carrying the credentials. Returned rather than executed so the caller decides
+// when — and so they are testable without a DuckDB present.
+std::vector<std::string> duckdb_s3_setup(const std::string& region, const std::string& endpoint,
+                                         const std::string& key, const std::string& secret,
+                                         const std::string& token, bool path_style);
+
 }  // namespace lb::recon

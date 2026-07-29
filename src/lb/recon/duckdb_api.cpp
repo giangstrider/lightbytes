@@ -198,6 +198,63 @@ std::expected<DuckDb::Rows, Error> DuckDb::query(const std::string& sql) const {
   return out;
 }
 
+std::string duckdb_iceberg_scan(const std::string& uri) {
+  std::string quoted = "'";
+  for (const char c : uri) {
+    if (c == '\'') quoted.push_back('\'');
+    quoted.push_back(c);
+  }
+  quoted += "'";
+  // allow_moved_paths lets a table read after its files were relocated — a MinIO
+  // fixture and a production bucket rarely share a path, and refusing on that
+  // would make the endpoint useless for exactly the checking it exists to do.
+  return "iceberg_scan(" + quoted + ", allow_moved_paths = true)";
+}
+
+std::vector<std::string> duckdb_s3_setup(const std::string& region, const std::string& endpoint,
+                                         const std::string& key, const std::string& secret,
+                                         const std::string& token, bool path_style) {
+  std::vector<std::string> out = {"INSTALL httpfs", "LOAD httpfs", "INSTALL iceberg",
+                                  "LOAD iceberg"};
+  // No credentials configured means DuckDB's own resolution — environment,
+  // ~/.aws — which is what a caller relying on an instance role expects.
+  if (key.empty() && secret.empty()) return out;
+
+  const auto lit = [](const std::string& v) {
+    std::string s = "'";
+    for (const char c : v) {
+      if (c == '\'') s.push_back('\'');
+      s.push_back(c);
+    }
+    return s + "'";
+  };
+  std::string secret_stmt = "CREATE OR REPLACE SECRET lb_recon_s3 (TYPE s3";
+  if (!key.empty()) secret_stmt += ", KEY_ID " + lit(key);
+  if (!secret.empty()) secret_stmt += ", SECRET " + lit(secret);
+  if (!token.empty()) secret_stmt += ", SESSION_TOKEN " + lit(token);
+  if (!region.empty()) secret_stmt += ", REGION " + lit(region);
+  if (!endpoint.empty()) {
+    // DuckDB wants the endpoint without a scheme, and told separately whether to
+    // speak plain HTTP — a MinIO fixture is almost always http on a bare host.
+    std::string host = endpoint;
+    bool ssl = true;
+    for (const char* p : {"http://", "https://"}) {
+      if (host.rfind(p, 0) == 0) {
+        ssl = std::string(p) == "https://";
+        host = host.substr(std::string(p).size());
+        break;
+      }
+    }
+    while (!host.empty() && host.back() == '/') host.pop_back();
+    secret_stmt += ", ENDPOINT " + lit(host);
+    secret_stmt += std::string(", USE_SSL ") + (ssl ? "true" : "false");
+  }
+  if (path_style) secret_stmt += ", URL_STYLE 'path'";
+  secret_stmt += ")";
+  out.push_back(secret_stmt);
+  return out;
+}
+
 std::expected<std::string, Error> duckdb_table_function(const std::string& path) {
   const auto ends = [&](const char* s) { return path.size() > std::strlen(s) && path.ends_with(s); };
   std::string quoted = "'";
@@ -207,6 +264,8 @@ std::expected<std::string, Error> duckdb_table_function(const std::string& path)
   }
   quoted += "'";
 
+  // An Iceberg table is a directory, not a file, so it is routed by scheme
+  // rather than extension — see `duckdb_iceberg_scan`.
   if (ends(".parquet")) return "read_parquet(" + quoted + ")";
   // allow_quoted_nulls=false is not a preference. DuckDB defaults it TRUE, which
   // reads a quoted empty field as NULL — collapsing the one distinction a CSV

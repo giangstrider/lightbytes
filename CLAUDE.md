@@ -57,8 +57,10 @@ lightbytes recon rows    whole rows by digest (--explain names the columns)
                          what is printed, never what is written
 lightbytes recon metrics count/distinct/nulls/sum/min/max, plus declared queries
 
-Endpoints: postgres, mysql, clickhouse, csv/tsv built in, plus parquet, json and
-xlsx when `libduckdb` can be `dlopen`'d. A file has no types and no key concept,
+Endpoints: postgres, mysql, clickhouse, csv/tsv built in, plus parquet, json,
+xlsx and **iceberg** when `libduckdb` can be `dlopen`'d. An `[sink.iceberg]`
+pipeline reconciles with no extra config: the bucket, prefix, namespace, table,
+endpoint and credentials all come from the sink block. A file has no types and no key concept,
 so it adopts the other side's — `parquet:///data/orders.parquet` against a table
 Just Works, and the report says what was adopted. `--keyless` compares as
 multisets; file and keyless sorts spill to disk rather than being held in memory.

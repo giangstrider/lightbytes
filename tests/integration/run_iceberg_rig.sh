@@ -380,6 +380,48 @@ echo "   spark: ${final_n} rows sum=${final_sum} | postgres: ${pg_final}"
 [ "${final_n} ${final_sum}" = "${pg_final}" ] || fail "after ${RESTARTS} kills the table does not equal the source"
 echo "   exactly-once held across ${RESTARTS} hard kills, deletes included"
 
+say "6b) recon reads the table back and agrees with Spark"
+# Spark has just confirmed the table equals the source. recon reads the same
+# table through DuckDB's iceberg extension and must reach the same verdict — two
+# independent readers over one table, which is the only kind of agreement worth
+# anything here. It also exercises the path a `[sink.iceberg]` pipeline takes
+# with no recon configuration at all: the endpoint comes from the sink block.
+if "${BIN}" recon schema --config "${WORKDIR}/pipe.toml" --table public.orders \
+     >"${WORKDIR}/recon-schema.log" 2>&1; then
+  echo "   schema: $(tail -1 "${WORKDIR}/recon-schema.log")"
+else
+  code=$?
+  # 21/22 are real verdicts; anything else means recon could not read the table.
+  if [ "${code}" != 21 ] && [ "${code}" != 22 ]; then
+    cat "${WORKDIR}/recon-schema.log"; fail "recon could not read the Iceberg table (exit ${code})"
+  fi
+  echo "   schema: $(tail -1 "${WORKDIR}/recon-schema.log")"
+fi
+
+if "${BIN}" recon rows --config "${WORKDIR}/pipe.toml" --table public.orders \
+     >"${WORKDIR}/recon-rows.log" 2>&1; then
+  grep -q "hold the same rows" "${WORKDIR}/recon-rows.log" \
+    || { cat "${WORKDIR}/recon-rows.log"; fail "recon reported clean without saying so"; }
+  echo "   rows:   recon agrees with Spark — the table equals the source"
+else
+  cat "${WORKDIR}/recon-rows.log"
+  fail "Spark says the table equals the source and recon disagrees"
+fi
+
+# And it must not agree unconditionally. One row inserted at the source and not
+# replicated has to come back named.
+src_psql -tAc "INSERT INTO public.orders (id) VALUES (987654) ON CONFLICT DO NOTHING" >/dev/null
+set +e
+"${BIN}" recon rows --config "${WORKDIR}/pipe.toml" --table public.orders \
+  >"${WORKDIR}/recon-drift.log" 2>&1
+drift=$?
+set -e
+[ "${drift}" = 21 ] || { cat "${WORKDIR}/recon-drift.log"; fail "recon missed an unreplicated row (exit ${drift})"; }
+grep -q "987654" "${WORKDIR}/recon-drift.log" \
+  || { cat "${WORKDIR}/recon-drift.log"; fail "recon did not name the missing key"; }
+echo "   drift:  the unreplicated row is caught and named"
+replicate >/dev/null 2>&1 || true
+
 say "7) delete_mode = position: a second table, verified by pyiceberg AND Spark"
 # The whole reason `position` mode exists is portability: **pyiceberg cannot read equality deletes
 # at all** (apache/iceberg#6568) but reads position deletes fine. So this phase gets an authority

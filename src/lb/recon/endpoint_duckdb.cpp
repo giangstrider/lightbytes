@@ -65,12 +65,13 @@ LogicalType logical_from_duckdb(std::string_view t) {
 // this feature cannot afford is another unverified rendering.
 class DuckDbEndpoint final : public IEndpoint {
  public:
-  DuckDbEndpoint(DuckDb db, std::string path, std::string table_fn)
-      : db_(std::move(db)), path_(std::move(path)), table_fn_(std::move(table_fn)) {}
+  DuckDbEndpoint(DuckDb db, std::string path, std::string table_fn, EndpointKind kind)
+      : db_(std::move(db)), path_(std::move(path)), table_fn_(std::move(table_fn)), kind_(kind) {}
 
-  EndpointKind kind() const override { return EndpointKind::duckdb; }
+  EndpointKind kind() const override { return kind_; }
   std::string describe() const override {
-    return "DuckDB " + db_.version() + " (" + path_ + ")";
+    return std::string(kind_ == EndpointKind::iceberg ? "Iceberg via DuckDB " : "DuckDB ") +
+           db_.version() + " (" + path_ + ")";
   }
 
   Capabilities capabilities() const override {
@@ -91,7 +92,7 @@ class DuckDbEndpoint final : public IEndpoint {
     auto r = db_.query("DESCRIBE SELECT * FROM " + table_fn_);
     if (!r) return std::unexpected(r.error());
     RelationSchema s;
-    s.engine = EndpointKind::duckdb;
+    s.engine = kind_;
     s.name = {"", basename()};
     int pos = 1;
     for (const auto& row : r->rows) {
@@ -175,19 +176,38 @@ class DuckDbEndpoint final : public IEndpoint {
   DuckDb db_;
   std::string path_;
   std::string table_fn_;
+  EndpointKind kind_;
 };
 
 }  // namespace
 
 std::expected<std::unique_ptr<IEndpoint>, Error> make_duckdb_endpoint(const EndpointSpec& spec) {
-  auto fn = duckdb_table_function(spec.path);
-  if (!fn) return std::unexpected(fn.error());
+  // An Iceberg table is a directory, so it is chosen by kind; everything else is
+  // a file and is chosen by extension.
+  std::string table_fn;
+  if (spec.kind == EndpointKind::iceberg) {
+    table_fn = duckdb_iceberg_scan(spec.path);
+  } else {
+    auto fn = duckdb_table_function(spec.path);
+    if (!fn) return std::unexpected(fn.error());
+    table_fn = *fn;
+  }
   auto db = DuckDb::open();
   if (!db) return std::unexpected(db.error());
   for (const auto& stmt : session_setup(EndpointKind::duckdb)) {
     if (auto r = db->query(stmt); !r) return std::unexpected(r.error());
   }
-  auto ep = std::make_unique<DuckDbEndpoint>(std::move(*db), spec.path, *fn);
+  // Object storage, when the URI needs it. Extensions are autoloaded from
+  // extensions.duckdb.org unless the build bundled them, so an offline host
+  // fails here with DuckDB's own message rather than at the first scan.
+  if (spec.path.rfind("s3://", 0) == 0 || spec.kind == EndpointKind::iceberg) {
+    for (const auto& stmt : duckdb_s3_setup(spec.region, spec.s3_endpoint, spec.access_key_id,
+                                            spec.secret_access_key, spec.session_token,
+                                            spec.path_style)) {
+      if (auto r = db->query(stmt); !r) return std::unexpected(r.error());
+    }
+  }
+  auto ep = std::make_unique<DuckDbEndpoint>(std::move(*db), spec.path, table_fn, spec.kind);
   // Prove the file is readable now rather than at the first scan, so an
   // unreadable path or a missing extension is reported as what it is.
   if (auto r = ep->describe_relation({}); !r) return std::unexpected(r.error());

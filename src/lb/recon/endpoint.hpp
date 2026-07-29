@@ -45,6 +45,7 @@ enum class EndpointKind : std::uint8_t {
   csv,
   parquet,
   duckdb,
+  iceberg,
 };
 
 std::string_view to_string(EndpointKind kind);
@@ -127,7 +128,16 @@ struct EndpointSpec {
 
   std::string url;  // clickhouse
 
-  std::string path;  // csv / parquet / duckdb
+  std::string path;  // csv / parquet / duckdb; the table URI for iceberg
+
+  // Object-store credentials, for an endpoint that reads through DuckDB's
+  // httpfs. Empty means DuckDB's own resolution (env, ~/.aws) applies.
+  std::string region;
+  std::string s3_endpoint;   // set for MinIO and other S3-compatible stores
+  std::string access_key_id;
+  std::string secret_access_key;
+  std::string session_token;
+  bool path_style = false;
 
   // Qualifies an unqualified table name. The Postgres search path is not
   // consulted: recon says which schema it read, always.

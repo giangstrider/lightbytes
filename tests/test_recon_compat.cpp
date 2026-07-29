@@ -8,6 +8,9 @@
 
 #include "lb/recon/compat.hpp"
 
+#include "lb/config.hpp"
+#include "lb/recon/endpoint.hpp"
+
 #include "lb_test.hpp"
 
 namespace {
@@ -262,4 +265,45 @@ LB_TEST(recon_is_lossy_matches_the_documented_severity_order) {
   LB_CHECK(lb::recon::is_lossy(Interchange::approximating));
   LB_CHECK(lb::recon::is_lossy(Interchange::narrowing));
   LB_CHECK(lb::recon::is_lossy(Interchange::incompatible));
+}
+
+// --- the endpoint an Iceberg sink resolves to --------------------------------
+
+LB_TEST(recon_resolves_an_iceberg_sink_rather_than_claiming_none_is_configured) {
+  // Before the Iceberg sink was taught to `from_sink`, a pipeline writing to it
+  // got "no sink is configured to reconcile against" — factually wrong, and it
+  // sends the reader to look at their config rather than at the gap.
+  lb::Config cfg;
+  lb::SinkIceberg i;
+  i.bucket = "lakehouse";
+  i.prefix = "warehouse";
+  i.namespace_ = "cdc";
+  i.table = "orders";
+  i.endpoint = "http://127.0.0.1:9000";
+  i.access_key_id = "K";
+  i.secret_access_key = "S";
+  cfg.sink_iceberg = i;
+
+  auto spec = lb::recon::EndpointSpec::from_sink(cfg);
+  LB_CHECK(spec.has_value());
+  LB_CHECK(spec->kind == lb::recon::EndpointKind::iceberg);
+  // The path comes from the config's own accessor, so the endpoint and the sink
+  // cannot drift about where the table lives.
+  LB_CHECK(spec->path == "s3://lakehouse/warehouse/cdc/orders");
+  LB_CHECK(spec->access_key_id == "K");
+  // A custom endpoint is usually a bare host, where a bucket-prefixed hostname
+  // does not resolve — `addressing = auto` has to mean path-style there.
+  LB_CHECK(spec->path_style);
+}
+
+LB_TEST(recon_iceberg_addressing_follows_the_sink_setting) {
+  lb::Config cfg;
+  lb::SinkIceberg i;
+  i.bucket = "b";
+  i.table = "t";
+  i.addressing = "virtual";
+  cfg.sink_iceberg = i;
+  auto spec = lb::recon::EndpointSpec::from_sink(cfg);
+  LB_CHECK(spec.has_value());
+  LB_CHECK(!spec->path_style);
 }

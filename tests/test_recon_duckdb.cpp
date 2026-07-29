@@ -55,3 +55,58 @@ LB_TEST(duckdb_availability_is_answerable_without_the_library) {
   const bool ok = lb::recon::DuckDb::available();
   LB_CHECK(ok || !ok);
 }
+
+// --- Iceberg -----------------------------------------------------------------
+
+LB_TEST(duckdb_iceberg_scan_is_pinned_and_quoted) {
+  const auto s = lb::recon::duckdb_iceberg_scan("s3://bucket/warehouse/cdc/orders");
+  LB_CHECK(s.find("iceberg_scan('s3://bucket/warehouse/cdc/orders'") != std::string::npos);
+  // A table read from a fixture bucket has files recorded under a different
+  // path than it now lives at; refusing on that would make the endpoint useless
+  // for exactly the checking it exists to do.
+  LB_CHECK(s.find("allow_moved_paths = true") != std::string::npos);
+  LB_CHECK(lb::recon::duckdb_iceberg_scan("s3://b/it's").find("'s3://b/it''s'") !=
+           std::string::npos);
+}
+
+LB_TEST(duckdb_s3_setup_loads_what_iceberg_needs) {
+  const auto stmts = lb::recon::duckdb_s3_setup("us-east-1", "", "", "", "", false);
+  std::string all;
+  for (const auto& s : stmts) all += s + ";";
+  LB_CHECK(all.find("LOAD httpfs") != std::string::npos);
+  LB_CHECK(all.find("LOAD iceberg") != std::string::npos);
+  // No credentials means DuckDB's own resolution — environment, ~/.aws — which
+  // is what an instance role expects. Inventing an empty secret would override it.
+  LB_CHECK(all.find("CREATE OR REPLACE SECRET") == std::string::npos);
+}
+
+LB_TEST(duckdb_s3_setup_builds_a_secret_when_credentials_are_given) {
+  const auto stmts = lb::recon::duckdb_s3_setup("eu-west-2", "http://127.0.0.1:9000", "K", "S",
+                                                "TOK", true);
+  std::string secret;
+  for (const auto& s : stmts) {
+    if (s.rfind("CREATE OR REPLACE SECRET", 0) == 0) secret = s;
+  }
+  LB_CHECK(!secret.empty());
+  LB_CHECK(secret.find("KEY_ID 'K'") != std::string::npos);
+  LB_CHECK(secret.find("SECRET 'S'") != std::string::npos);
+  LB_CHECK(secret.find("SESSION_TOKEN 'TOK'") != std::string::npos);
+  LB_CHECK(secret.find("REGION 'eu-west-2'") != std::string::npos);
+  // DuckDB wants the host without a scheme, and told separately whether to speak
+  // TLS. A MinIO fixture is almost always plain http on a bare host, and passing
+  // the scheme through makes the request go nowhere with an opaque error.
+  LB_CHECK(secret.find("ENDPOINT '127.0.0.1:9000'") != std::string::npos);
+  LB_CHECK(secret.find("USE_SSL false") != std::string::npos);
+  LB_CHECK(secret.find("URL_STYLE 'path'") != std::string::npos);
+}
+
+LB_TEST(duckdb_s3_setup_keeps_tls_on_for_an_https_endpoint) {
+  const auto stmts = lb::recon::duckdb_s3_setup("", "https://s3.example.com", "K", "S", "", false);
+  std::string secret;
+  for (const auto& s : stmts) {
+    if (s.rfind("CREATE OR REPLACE SECRET", 0) == 0) secret = s;
+  }
+  LB_CHECK(secret.find("ENDPOINT 's3.example.com'") != std::string::npos);
+  LB_CHECK(secret.find("USE_SSL true") != std::string::npos);
+  LB_CHECK(secret.find("URL_STYLE") == std::string::npos);
+}

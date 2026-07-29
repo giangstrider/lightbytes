@@ -103,10 +103,16 @@ std::expected<Config, Error> parse(const toml::table& root, const std::string& p
   // also catches a misspelt [source.postgres].
   for (const char* kind : {"sqlserver", "oracle"}) {
     if (root.at_path(std::string("source.") + kind).as_table() != nullptr) {
+      // Named with its file. `serve` loads several configs and shows one
+      // `config_error` per pipeline row, so a message that does not say WHICH
+      // file sends an operator to check all of them. This is also the only
+      // parse-time error, and the reason `path` is a parameter at all — it was
+      // unused, which `-Wunused-parameter` reported and a grep for `error:`
+      // discarded.
       return std::unexpected(Error{ErrorClass::config,
-                                   std::string("[source.") + kind +
-                                       "] is not supported yet; this build "
-                                       "replicates from [source.postgres]"});
+                                   path + ": [source." + kind +
+                                       "] is not supported yet; this build replicates from "
+                                       "[source.postgres] and [source.mysql]"});
     }
   }
 
@@ -255,6 +261,7 @@ std::expected<Config, Error> parse(const toml::table& root, const std::string& p
   if (const auto* rec = root.get_as<toml::table>("recovery")) {
     if (auto v = get_string(*rec, "on_slot_invalidation"); !v.empty()) {
       cfg.recovery.on_slot_invalidation = v;
+      cfg.recovery.on_slot_invalidation_explicit = true;
     }
   }
 
@@ -308,6 +315,18 @@ std::expected<Config, Error> parse(const toml::table& root, const std::string& p
         cfg.recon.tables.push_back(std::move(rt));
       }
     }
+  }
+
+  // The recovery default follows the SINK, because the two policies are not
+  // equally available. `resnapshot` rebuilds each table by COPYing it into a
+  // Postgres destination; an object store has no table to rebuild in place, and
+  // no full-reload path exists for one. So a config that never mentioned the
+  // setting gets the one that can actually run, rather than being refused at
+  // startup for a choice it did not make — while an explicit `resnapshot` on such
+  // a sink is still an error in `validate()`, since that is an operator relying
+  // on a recovery they do not have.
+  if (!cfg.sink_postgres && !cfg.recovery.on_slot_invalidation_explicit) {
+    cfg.recovery.on_slot_invalidation = "fail";
   }
 
   return cfg;
@@ -490,6 +509,42 @@ std::expected<void, Error> Config::validate() const {
   if (recovery.on_slot_invalidation != "resnapshot" && recovery.on_slot_invalidation != "fail") {
     return fail("recovery.on_slot_invalidation must be 'resnapshot' or 'fail', got '" +
                 recovery.on_slot_invalidation + "'");
+  }
+  // Decided HERE rather than at recovery time, which is the whole point.
+  //
+  // `resnapshot` rebuilds each table by COPYing it into a Postgres destination.
+  // An object store is not one: there is no table to rebuild in place, and the
+  // full source re-read that would replace the journal does not exist yet —
+  // `run_snapshot` targets [sink.postgres] too, so an object-store pipeline has
+  // never had an initial-load path either. It streams CDC from the slot's
+  // consistent point and nothing else.
+  //
+  // The refusal used to come from `recover_from_invalidation`, reached only once
+  // the slot is already gone: the operator discovers the policy they configured
+  // cannot run at the exact moment they are relying on it, mid-outage, with WAL
+  // piling up on their primary. Two changes, and the split between them matters:
+  //
+  //   - a config that never mentioned it takes the honest DEFAULT for its sink,
+  //     rather than being refused for a choice it did not make;
+  //   - an EXPLICIT `resnapshot` on a sink that cannot do it is an error at load,
+  //     so `check` says it and `run` says it on the first start.
+  if (!sink_postgres && recovery.on_slot_invalidation == "resnapshot") {
+    // The un-asked-for default is resolved at load (see the end of `parse`), so
+    // reaching here means the file said `resnapshot` out loud.
+    {
+      const auto sink = configured_sink();
+      return fail(
+          "recovery.on_slot_invalidation = \"resnapshot\" needs [sink.postgres]; this "
+          "pipeline writes to [sink." + std::string(sink.empty() ? "?" : sink) +
+          "]. Rebuilding means re-reading every source table, and that path targets a "
+          "Postgres destination only — an object store has no table to rebuild in "
+          "place, and there is no full-reload path for one yet.\n"
+          "  Use on_slot_invalidation = \"fail\", which is the default for this sink: "
+          "the pipeline stops with exit 13 and touches nothing, and recovery is an "
+          "operator one — republish the data and point readers at it.\n"
+          "  Better still, avoid needing it: raise max_slot_wal_keep_size on the "
+          "source so the slot is not invalidated in the first place.");
+    }
   }
   return {};
 }

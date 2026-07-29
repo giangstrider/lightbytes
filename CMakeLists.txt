@@ -150,7 +150,9 @@ add_library(lb_core
   src/lb/recon/endpoint_csv.cpp
   src/lb/recon/endpoint_duckdb.cpp
   src/lb/recon/endpoint_mysql.cpp
+  src/lb/recon/endpoint_parquet.cpp
   src/lb/recon/endpoint_postgres.cpp
+  src/lb/recon/lag.cpp
   src/lb/recon/local_scan.cpp
   src/lb/recon/metrics.cpp
   src/lb/recon/native_types.cpp
@@ -257,6 +259,8 @@ if(LB_BUILD_TESTS)
     tests/test_recon_diff_writer.cpp
     tests/test_recon_duckdb.cpp
     tests/test_recon_metrics.cpp
+    tests/test_recon_lag.cpp
+    tests/test_recon_parquet.cpp
     tests/test_recon_scan.cpp
     tests/test_recon_spill.cpp
     tests/test_recon_schema.cpp

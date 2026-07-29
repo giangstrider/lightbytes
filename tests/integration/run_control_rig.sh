@@ -15,7 +15,9 @@
 #   - the "one `run` per pipeline" guard refuses by name rather than letting two
 #     streams fight over the slot;
 #   - a recon job's exit code survives as a distinct verdict;
-#   - a non-loopback bind with no token is refused before a socket exists.
+#   - a non-loopback bind with no token is refused before a socket exists;
+#   - and the dashboard, in a real browser, against this very server: layout,
+#     dark mode, a click path, and what it asks the network for (phase 12b).
 #
 # Every phase is written to fail rather than pass vacuously: the kill phases
 # assert the thing was actually running first, and the adoption phase asserts
@@ -350,6 +352,30 @@ if command -v node >/dev/null 2>&1; then
     || fail "the dashboard cannot render this server's own payloads"
 else
   echo "   (node absent: render check skipped, not passed)"
+fi
+
+say "12b. the dashboard in a real browser"
+# What the node check above cannot see: whether the CSS applied, whether the
+# dark-mode block ever matches, whether a button is reachable, whether clicking
+# it does what its label says, and whether the page asks the network for
+# anything. Three bugs came out of the first run of this — a `.hidden` utility
+# that lost on specificity so the recon form showed both modes at once, a grid
+# item that pushed the page wider than the viewport, and a favicon 404 on every
+# load. None of them threw, so none of them were visible to a DOM-level check.
+#
+# Screenshots land outside WORKDIR on purpose: they are for a human to look at,
+# and the trap removes WORKDIR.
+SHOTS=${LB_SHOTS_DIR:-${TMPDIR:-/tmp}/lb-dashboard-shots}
+if command -v node >/dev/null 2>&1; then
+  RIG_DIR=$(cd "$(dirname "$0")" && pwd)
+  set +e
+  node "${RIG_DIR}/tools/browser_check.js" "http://127.0.0.1:${API_PORT}/" "${SHOTS}"
+  browser_rc=$?
+  set -e
+  [ "${browser_rc}" -eq 0 ] || fail "the dashboard does not survive a real browser"
+  echo "   screenshots kept in ${SHOTS}"
+else
+  echo "   (node absent: browser check skipped, not passed)"
 fi
 
 say "13. final consistency"

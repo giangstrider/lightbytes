@@ -1,9 +1,11 @@
 #include "lb/recon/endpoint.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 
 #include "lb/config.hpp"
+#include "lb/recon/duckdb_api.hpp"
 #include "lb/recon/endpoints_impl.hpp"
 
 namespace lb::recon {
@@ -242,10 +244,41 @@ std::expected<std::unique_ptr<IEndpoint>, Error> make_endpoint(const EndpointSpe
     case EndpointKind::postgres: return make_postgres_endpoint(spec);
     case EndpointKind::mysql: return make_mysql_endpoint(spec);
     case EndpointKind::clickhouse: return make_clickhouse_endpoint(spec);
-    // CSV has a built-in reader that works in a static binary; everything else
-    // is DuckDB's, which needs a shared library.
+    // CSV and Parquet have built-in readers and work in a static binary, which
+    // cannot `dlopen` anything; JSON, xlsx and Iceberg are DuckDB's. A local
+    // Parquet file therefore reads natively by default and `duckdb://` names the
+    // other reader explicitly — which is what lets the rig require the two to
+    // agree about the same file, the same gate the CSV reader is held to.
     case EndpointKind::csv: return make_csv_endpoint(spec);
-    case EndpointKind::parquet:
+    case EndpointKind::parquet: {
+      // An object store is DuckDB's; it already has the credential plumbing.
+      const bool remote =
+          spec.path.rfind("s3://", 0) == 0 || spec.path.rfind("http", 0) == 0;
+      if (!remote) {
+        auto native = make_parquet_endpoint(spec);
+        if (native) return native;
+        // Fall back only for a shape the built-in reader REFUSES — dictionary
+        // encoding (pyarrow's default for strings, so the common case rather
+        // than an exotic one), a nested schema, a NANOS timestamp. Those are
+        // `decode`. A file that is missing or unreadable is `config`, and
+        // handing that to DuckDB replaces "cannot open '<path>'" with a pattern
+        // error naming a glob nobody typed.
+        //
+        // Which reader ran is never hidden: `describe()` says "Parquet (…)" or
+        // "DuckDB <version> (…)" and that string heads every report. It has to
+        // be visible, or the rig's "both readers agree about this file" phase
+        // could be comparing DuckDB against itself and passing for that reason.
+        if (native.error().cls != ErrorClass::decode || !DuckDb::available()) return native;
+        // Say why, on stderr so `--json` on stdout is untouched. Without this the
+        // fallback is invisible: an operator on a dynamic build sees it work, the
+        // same file on the static binary is refused, and nothing ever connected
+        // the two. SNAPPY is the usual reason — it is parquet-mr's and DuckDB's
+        // default, and only uncompressed and zstd are decoded here.
+        std::fprintf(stderr, "note: reading '%s' through DuckDB — %s\n", spec.path.c_str(),
+                     native.error().message.c_str());
+      }
+      return make_duckdb_endpoint(spec);
+    }
     case EndpointKind::iceberg:
     case EndpointKind::duckdb: return make_duckdb_endpoint(spec);
     case EndpointKind::s3:

@@ -49,6 +49,10 @@ Each of these has been run and observed passing, not merely written.
 | MySQL connection, against a live server | Handshake, both auth plugins, TLS upgrade and text result sets, verified against **MySQL 8.0.46** in Docker. Negotiated TLSv1.3 with `caching_sha2_password`; NULL and the empty string came back distinct (`NULL` vs `''`), which is the three-state discipline surviving the result-set decoder; a 20 MB value round-tripped, exercising the 16 MiB continuation rule that a payload of exactly 0xFFFFFF triggers. All four auth paths checked: cached fast path over plaintext, the plugin-switch path for a `mysql_native_password` user, a wrong password (clean `source_privilege` error carrying MySQL's own 1045/28000), and — the one that matters — **a fresh `caching_sha2` user over plaintext is refused with an actionable message rather than sending the password in the clear**. RSA key exchange is deliberately not implemented: it would be a second rarely-exercised secret path, and refusing points at the two configurations that are safe. |
 | MySQL wire protocol (pure parts) | Framing, length-encoded primitives, handshake parsing and both auth scrambles. The scrambles are checked against the algorithm reimplemented in Python from MySQL's documented definition — `native_password` is `SHA1(pw) XOR SHA1(scramble + SHA1(SHA1(pw)))` while `caching_sha2` puts the scramble *second*, and getting that backwards is a self-consistent error that would only surface as "access denied" against a live server. Also asserted: the client never requests LOCAL INFILE, a TLS handshake response carries no credentials, and a server that omits `kPluginAuth` falls back to `mysql_native_password`. libFuzzer target plus a deterministic ASan stress pass (3000 random inputs, every truncation and mutation of a real greeting). **No live connection yet** — see the gap list. |
 | **Control plane (`serve`)** | `run_control_rig.sh`, 13 phases against a live PG17. A pipeline registered over the API replicates real rows (`md5(source) == md5(target)`) at every stage. **SIGKILL the job**: `serve` survives, records `signalled`/signal 9 with *no* exit code invented, and a restarted job resumes with no loss or duplication. **SIGKILL `serve`**: the pipeline keeps running — asserted alive before adoption is claimed, so the phase cannot pass vacuously — and a new `serve` re-adopts it and keeps replicating. An adopted job can still be stopped. A clean stop is honoured by SIGTERM and asserted *not* to have escalated to SIGKILL. The one-`run`-per-pipeline guard refuses by name. A recon job's verdict lands as one of the documented outcomes. `--listen 0.0.0.0` with no token is refused before a socket exists; with a token, `/api/*` is 401 without it and `/healthz` still answers. The dashboard is served from inside the binary and asserted to reference no external resource. |
+| Parquet **without DuckDB**, and the two readers agreeing | `run_recon_data_rig.sh` phases 23b–23e. The fixture is written by **pyarrow**, not by the duckdb CLI: duckdb writes SNAPPY, which the built-in reader refuses by name, so a duckdb fixture would silently take the fallback and the phase would test nothing. 2000 rows across **15 row groups** — several on purpose, because a cursor that stopped after the first group would report every later row as missing and a single-group fixture could never catch it — compared against the Postgres table they came from and found identical, then against DuckDB's reader on the same file. Phase 23b asserts `Parquet (` appears and greps for `DuckDB` as a failure, so it cannot pass by having fallen back; 23d damages two cells and requires both named; 23e requires a SNAPPY file to still compare, through the fallback, with the reason printed. |
+| Comparing against a live pipeline | `run_recon_data_rig.sh` phases 35–41, and each half constrains the other. With the pipeline stopped, `--at-rest` exits **22** having compared nothing (asserted by requiring no summary in the output). With a live pipeline held across three phases, `--on-lag recheck` waits for the watermark to reach the scan-start position and labels the 200 in-flight rows `transient (replication lag)`; then destination-only damage that the live pipeline cannot repair must survive the same wait and be named **drift**. Without the second phase the feature could label everything transient and still pass the first. A timed `--recheck` on the same damage must print `NOT a watermark wait`, which is what stops the two policies collapsing into one. Both flags refuse two bare URIs (exit 10), and a misspelt `--on-lag` policy is refused rather than ignored. The `REPEATABLE READ` scan must produce byte-identical output to `--no-consistent-scan` on a still table, and must not leak a snapshot — proven by inserting a row after one scan and requiring the next to see it. |
+| **The control plane against a MySQL source** | `run_mysql_control_rig.sh`, 11 phases, mysql:8.0 → postgres:17. `serve` supervising a non-Postgres pipeline: rows replicate through a job started over the API, SIGKILL on the job records signal 9 with no invented exit code and the restart resumes from the GTID set, SIGKILL on `serve` leaves the pipeline running and a new `serve` re-adopts it, a clean stop is honoured by SIGTERM. The source-specific assertions are the point: status must NOT contain `restart_lsn`, `wal_status`, `confirmed_flush_lsn`, `slot_exists` or `slot_active` — a binlog reserves nothing on our behalf — and the watermark must not read as a Postgres LSN. |
+| The dashboard **in a real browser** | `tools/browser_check.js` under headless Chrome, phase 12b of both control rigs, against the rig's own live `serve`. Layout boxes, no horizontal overflow at 1280px or 420px, custom properties resolving, dark mode producing a genuinely dark background, the tab click switching views, the `.hidden` toggles actually hiding, an Output click filling the log panel, and no request off 127.0.0.1. Three bugs on the first run; see gap 12 below. |
 | Control-plane units | 78 cases across the store, the supervisor, the HTTP server and the API. The supervisor's are driven against **real processes** (`/bin/sh`), not mocks — what is under test is the interaction with `waitpid`, pipes and signals, and a fake of those would only confirm the fake. Clean under ASan **and TSan**, which is the one that matters: the supervisor runs a reader thread per job against a shared store while the HTTP thread reads it. |
 | Admin HTTP server | Had **no tests at all** before this; now 25, including a request split across two packets with a real pause between them, a body stopped exactly at `Content-Length` (anything past it belongs to the next request, not this one), an over-cap body, headers that never end, a client that connects and says nothing, and the token paths. |
 | Snowflake SQL/naming | Unit-tested: journal DDL, deterministic stage file names, COPY INTO, QUALIFY-dedupe MERGE. Now an `ISink`, so it is reachable from `run` — and `read_watermark()` actually parses the response instead of returning its own in-memory value, which was the named anti-pattern: a restart would have resumed from zero and replayed everything. |
@@ -115,17 +119,31 @@ Each of these has been run and observed passing, not merely written.
    `[source.mysql]` still fails config validation with "not supported yet", which is
    the honest state until a pipeline can actually run.
 
-8. **An object-store pipeline has no recovery path.** If the source's history is
-   gone (slot invalidated, watermark below `restart_lsn`), `run` takes the
-   `[recovery]` policy and `recover_from_invalidation` refuses with "slot-
-   invalidation recovery targets [sink.postgres] only" — it rebuilds tables by
-   COPYing into a Postgres destination, which an object store is not. Found while
-   trying to force republished objects in the S3 rig by rewinding its progress
-   object; the engine correctly reported unrecoverable WAL instead, which is why
-   the rig now reproduces duplication by copying an object rather than by rewinding.
-   For an object store the right answer is probably to re-publish a fresh snapshot
-   under a new schema prefix and let the reader see it, but nothing implements that
-   yet, and `on_slot_invalidation = "fail"` is the honest setting meanwhile.
+8. **An object-store pipeline still has no automatic recovery path — but it now
+   fails fast rather than mid-outage.** If the source's history is gone (slot
+   invalidated, watermark below `restart_lsn`), rebuilding means re-reading every
+   source table, and that path COPYs into a Postgres destination. An object store
+   is not one, and there is no full-reload path for one at all: `run_snapshot`
+   targets `[sink.postgres]` too, so an object-store pipeline has never had an
+   initial-load path either — it streams CDC from the slot's consistent point and
+   nothing else. Replacing the journal wholesale is therefore a milestone (routing
+   the snapshot through `ISink::apply`, plus a generation marker so readers know
+   what is superseded), not a fix.
+
+   **What changed (2026-07-29):** the refusal used to come from
+   `recover_from_invalidation`, which is reached *only once the slot is already
+   gone* — the operator discovered that the policy they had configured could not
+   run at the exact moment they were relying on it, mid-outage, with WAL piling up
+   on their primary. Now the default follows the sink (`"fail"` for anything but
+   Postgres, so no existing config is refused for a choice it did not make), and
+   an **explicit** `on_slot_invalidation = "resnapshot"` on such a sink is a
+   config error at load — so `check` says it and `run` says it on the first start,
+   naming the sink and the remedy. Three unit tests, including that a Postgres
+   sink still defaults to `resnapshot`.
+
+   Originally found while trying to force republished objects in the S3 rig by
+   rewinding its progress object; the engine correctly reported unrecoverable WAL
+   instead, which is why the rig reproduces duplication by copying an object.
 
 9. **The differential cross-checks never ran in CI.** `test_parquet`,
    `test_snowflake` and `test_snowflake_auth` skip themselves when
@@ -155,11 +173,23 @@ Each of these has been run and observed passing, not merely written.
     containerised build reports no output and no error, check what the container
     can actually see before believing it.
 
-11. **The control rig has been run on PG17 and PG13**, the two ends of the
-    supported range, but not on 14–16 and not against a MySQL source. CI now runs
-    it across the whole matrix. Nothing in `serve` is version-specific — it spawns
-    verbs and reads their exit codes — but until that matrix runs, that is an
-    argument rather than evidence.
+11. ~~The control rig has been run on PG17 and PG13 but not on 14–16 and not
+    against a MySQL source.~~ **Resolved.** CI runs `run_control_rig.sh` across
+    PG 13–17, and `run_mysql_control_rig.sh` now exists and passes locally
+    (mysql:8.0 → postgres:17), so "serve is source-agnostic" is evidence rather
+    than an argument. What only a MySQL source could show, and now does: the API's
+    status must speak the SOURCE's vocabulary — the rig fails if `restart_lsn`,
+    `wal_status`, `confirmed_flush_lsn`, `slot_exists` or `slot_active` appear for
+    a binlog, because a binlog reserves nothing on our behalf and that is the most
+    important operational difference there is — and a killed job must resume from
+    the GTID set, asserted by requiring the watermark not to look like a Postgres
+    LSN (`3298534899845|<uuid>:1-13` is the shape it should have). Eleven phases,
+    including both kill directions and the dashboard rendering a MySQL pipeline.
+
+    One bug found writing it: the rig's own digest sorted by the rendered row,
+    which puts MySQL's `utf8mb4_0900_ai_ci` against Postgres' collation — 900 rows
+    on both sides, identical values, different digests. It reads exactly like a
+    replication bug. It orders by the BIGINT key now.
 
 12. **The dashboard's render path is exercised; its appearance is not.**
     It now has two sections — ingestion and reconciliation — as peers, sharing one
@@ -176,10 +206,42 @@ Each of these has been run and observed passing, not merely written.
     is the exact drift that endpoint exists to prevent. Skipped, not passed, where
     node is absent — which includes CI.
 
-    What is still unverified is everything a browser would show: layout, CSS, dark
-    mode, whether a button is reachable, and whether clicking it does what its
-    label says. **Nobody has opened this page.** The click handler is covered only
-    in the sense that it parses.
+    ~~What is still unverified is everything a browser would show.~~ **Resolved
+    (2026-07-29).** `tools/browser_check.js` drives the page in headless Chrome
+    over the DevTools protocol — no npm dependency, node's global `WebSocket` is
+    enough — against the rig's own live `serve`, as phase 12b of both control
+    rigs. It asserts what a DOM check structurally cannot: that every panel has a
+    nonzero box, that the page does not scroll horizontally at 1280px or at 420px,
+    that `--accent` resolves at all (so the `:root` block applied), that
+    `prefers-color-scheme: dark` actually produces a dark background and light
+    text, that clicking Reconciliation shows the recon view and hides the
+    ingestion one, that the `.hidden` toggles really hide, that clicking Output
+    fills the log panel, and that the page requests nothing off 127.0.0.1 — a
+    network claim, checked at the network, where the old grep for `src="https://`
+    could only see a literal tag. Screenshots are written for a human, and were
+    looked at.
+
+    **Three bugs on its first run**, all of which left the DOM exactly as
+    `check_dashboard.js` saw it and none of which threw:
+    - `.hidden { display: none }` (specificity 0-1-0) lost to
+      `label.field { display: grid }` (0-1-1), so **every** `<label class="field
+      hidden">` stayed on screen: the Left/Right URI boxes were visible while "a
+      pipeline" was selected, and the pipeline picker stayed visible while two
+      URIs were being typed. Both toggles ran correctly and neither did anything.
+    - `main` is a grid, and a grid item is `min-width: auto`, so it refused to
+      shrink below the jobs table's seven columns and pushed the **page** 145px
+      wider than a 420px viewport — header, tabs and error banner all scrolled
+      away to read a pid. Fixed by `main > * { min-width: 0 }` plus `.scroll-x`
+      panels, so the overflow lands on the table that asked for it.
+    - a `/favicon.ico` 404 on every single page load, which is noise in the
+      operator's log for something that is not wrong. Now an inline `data:` URI,
+      so it is not a network request either.
+
+    Each was verified non-vacuous by reverting the fix and watching the check name
+    it. The 503 the pass also surfaced was not a page bug: `/api/pipelines/{id}/
+    status` answered **500** when the *source* was down, which pages whoever owns
+    the control plane for an ordinary database outage. `source_connectivity` and
+    `sink_connectivity` now map to **503**.
 
 Gaps (2) and (3) above are closed by CI. Gap 1 needs an account; gap 5 needs the
 CI matrix, which covers the three versions this machine has not run.
@@ -196,14 +258,17 @@ fixes failed. See the bug table. Every job now runs on every PR.
 **v0.4 is complete** — heartbeat, `resync --table` and slot-invalidation
 recovery all shipped and rig-verified. What is next:
 
-1. **Reconciliation: the two things R1–R5 left open.** A **native Parquet
-   reader**, so the fully static musl artifact — which cannot `dlopen` anything —
-   can read Parquet too, and so the S3 sink's own output can be checked against
-   the source without a third-party library in the loop. And **watermark-aware
-   lag classification**: `--recheck` is a second look, not the watermark wait
-   §17.7 describes, and `--at-rest` and the `REPEATABLE READ` scan are not built,
-   so neither side is currently self-consistent against a moving table. Also
-   still unverified: whether DuckDB static-links on musl at all.
+1. ~~Reconciliation: the two things R1–R5 left open.~~ **Both shipped
+   (2026-07-29)** — see the table entries below. What remains from that item:
+   **whether DuckDB links on musl at all** is still unverified, though it matters
+   less now that Parquet no longer needs it. The built-in reader's scope is also
+   narrower than DuckDB's on purpose — SNAPPY (parquet-mr's and DuckDB's default),
+   dictionary encoding (pyarrow's default for strings) and nested schemas are
+   refused by name rather than approximated. On a dynamic build those fall back to
+   DuckDB and say why; **on the static binary they are a refusal**, so "the static
+   artifact can reconcile Parquet" is true of the files this project writes and of
+   uncompressed/zstd PLAIN files, not of every Parquet in the world. Adding SNAPPY
+   would widen it most.
 2. **A Snowflake rig**, once an account exists. Highest-value single item —
    it converts the largest block of unverified code into verified code.
 3. **Recovery hardening the rigs point at.** Two things the invalidation work
@@ -233,6 +298,12 @@ from writing a rig — never from unit tests, which is the argument for the rigs
 
 | Bug | Consequence | Found by |
 |---|---|---|
+| `.hidden` lost a CSS specificity contest | `.hidden { display: none }` is (0,1,0) and `label.field { display: grid }` is (0,1,1), so **every** `<label class="field hidden">` on the dashboard stayed visible. The recon form showed the Left/Right URI boxes while "a pipeline" was selected and kept the pipeline picker while two URIs were being typed — an operator cannot tell which side the comparison will use. Both toggles ran, the class was added, the DOM said "hidden", and nothing threw. | Opening the page in headless Chrome for the first time and reading the screenshot, then measuring `getComputedStyle` to confirm. Invisible to `check_dashboard.js`, whose element stub has a no-op `classList`. |
+| The dashboard pushed the page wider than the viewport | `main` is a grid and a grid item is `min-width: auto`, so it would not shrink below the jobs table's seven columns: 145px of horizontal overflow at 420px, which scrolls the header, the tabs and the error banner off-screen to read a pid. The first fix — `overflow-x: auto` on the panels — did nothing, because the grid item never shrank for the panel to overflow inside. | The browser check's overflow assertion, then a DOM walk for every element wider than `clientWidth`, which named `#view-ingestion` rather than the table everyone would have suspected. |
+| `/api/pipelines/{id}/status` answered 500 for a down source | An ordinary database outage was reported as an internal error of the control plane, so anyone alerting on `serve`'s 5xx rate pages the wrong team. The question was answered correctly; the answer was "that thing is unreachable". `source_connectivity` and `sink_connectivity` map to **503** now. | The browser check recording the URL of every 4xx/5xx response — the console only says "Failed to load resource: 500", and which resource is the entire question. |
+| A MySQL `current_wal_end` was a bare within-file offset | The Postgres path fills that field with an end-of-log position directly comparable to `sink_watermark`; the MySQL path stored `SHOW MASTER STATUS`'s **offset**, while the watermark is the packed ordinal (`file_seq << 40 \| offset`). Nothing compared them yet, so it was silent — and the first consumer that did (`--at-rest`) would have concluded a rotating pipeline was ahead of its own source. Fourth instance of "a position is a number plus the space it lives in"; the packing is now one named `binlog_ordinal()` rather than open-coded in four places. | Reading `status.cpp` before building `--at-rest` on top of it, having been warned by the three previous instances. |
+| `can_force_byte_order` never handled `iceberg` | Added in phase G and missing from a switch on `EndpointKind`, so it fell through to `false` and declared a perfectly comparable text key incomparable on an Iceberg endpoint. `-Wall` reported it as `enumeration value 'iceberg' not handled`, and a build-log filter of `grep -E "error"` throws that away — exactly the hazard already written down in CLAUDE.md. | Grepping the build output for `warning:` as well as `error:`, as the note says to. |
+| A recheck report claimed "replication lag" on a timer's evidence | The wording predated the watermark wait: `--recheck` sleeps for a guessed number of seconds, and a difference that went away meanwhile says nothing about why — yet the report said "which is replication lag rather than drift", the sentence an operator uses to close an alert. Now the claim is tied to `watermark_confirmed`, and a timed recheck says `NOT a watermark wait`. Reported in the `--json` payload too, since it changes what the other numbers mean. | Writing `--on-lag recheck` and noticing the new, *stronger* code path would have printed the same sentence as the old, weaker one. |
 | `serve`'s listening socket was not close-on-exec | Every job it spawned inherited the control socket, so the port stayed bound for as long as any child lived. A `serve` that was killed and restarted could not rebind: `cannot bind 127.0.0.1:7644: Address already in use`, pointing at a process an operator cannot find, while the actual holder is a `lightbytes run` that looks entirely innocent. `SO_REUSEADDR` does not help — the socket is not lingering, it is genuinely still open in the child. | `run_control_rig.sh` phase 5, which kills `serve` and requires a new one to start. Nothing else would have: the port is only contended after a restart *while a job survives*, which is exactly the scenario the adoption path exists for. |
 | The supervisor finalised a job only on pipe EOF | A pipe reaches EOF when the *last* writer closes it, and a job's children inherit its stdout — so a grandchild outliving the job holds it open and a dead job is displayed as running for as long as the grandchild lives. Reached by the ordinary stop path: SIGTERM kills the shell, the `sleep` it had already started carries on holding the pipe. Draining is now bounded. | `supervisor_stop_terminates_a_running_job` timing out. The diagnosis needed a probe of the real spawn path — the first two theories (exec optimisation, an unhonoured trap) were both disproved by running them. |
 | A test signalled a job the instant it existed | `posix_spawn` returns as soon as the child is created, before a shell asked to install a trap has installed it, so SIGTERM was handled by the *default* disposition. The escalation test "passed" or failed on scheduling and proved an escalation that never happened. Tests now wait for the job to print that it is ready. The same is true of `lightbytes run`, whose handler is installed a few statements into `main()`. | Instrumenting the failing assertion instead of theorising about it: the probe printed `signal=15` where the code under test can only produce 9. |

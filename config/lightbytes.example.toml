@@ -51,6 +51,12 @@ interval = "30s"
 # incremental way forward. "resnapshot" rebuilds every published table from a
 # fresh slot and carries on; each table's previous copy is kept aside, so this
 # destroys nothing. "fail" stops with the remediation instead.
+#
+# "resnapshot" needs [sink.postgres] — rebuilding means COPYing each table into a
+# Postgres destination, and an object store has no table to rebuild in place. For
+# any other sink the default is "fail" automatically; setting "resnapshot" there
+# explicitly is a config error, refused at load rather than during the outage it
+# would be needed in.
 [recovery]
 on_slot_invalidation = "resnapshot"
 

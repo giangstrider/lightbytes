@@ -86,8 +86,18 @@ std::expected<RecoveryStats, Error> recover_from_invalidation(const Config& cfg,
                                                               const std::atomic<bool>& stop) {
   RecoveryStats stats;
   if (!cfg.sink_postgres) {
-    return std::unexpected(
-        Error{ErrorClass::config, "slot-invalidation recovery targets [sink.postgres] only"});
+    // Belt and braces. `Config::validate()` refuses an explicit `resnapshot` on a
+    // non-Postgres sink at LOAD, and defaults the un-asked-for case to "fail", so
+    // this is not reachable through the ordinary path any more — which is the
+    // point: an operator used to discover the policy could not run at the exact
+    // moment they were relying on it, mid-outage. It stays as a guard because a
+    // future caller could reach it another way, and a wrong answer here rebuilds
+    // nothing while reporting success.
+    return std::unexpected(Error{
+        ErrorClass::config,
+        "slot-invalidation recovery rebuilds tables by COPYing into [sink.postgres]; "
+        "this pipeline has no Postgres destination. Use on_slot_invalidation = "
+        "\"fail\", which is the default for this sink."});
   }
 
   auto src = pg::Conn::connect(cfg.pg_source().dsn, ErrorClass::source_connectivity);

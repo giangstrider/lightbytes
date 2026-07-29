@@ -348,14 +348,34 @@ std::string render_compare(const CompareStats& stats, const SchemaDiff& diff,
   }
 
   if (recheck.has_value()) {
-    const auto [n, still] = *recheck;
-    out += "\nsecond look: " + std::to_string(n) + " key(s) re-read, " + std::to_string(still) +
-           " still differing";
+    const auto n = recheck->rechecked;
+    const auto still = recheck->still_differing;
+    // The qualifier is on the HEADER, not on the resolved line, so it appears
+    // whichever way the second look came out. An operator reading "1 still
+    // differing" needs to know what kind of check produced it just as much as one
+    // reading "1 resolved" does — and when nothing resolves there is no other
+    // line to hang it on.
+    out += std::string("\nsecond look (") +
+           (recheck->watermark_confirmed
+                ? "the destination reached the source position observed at scan start"
+                : "timed, NOT a watermark wait — use --on-lag recheck for that") +
+           "): " + std::to_string(n) + " key(s) re-read\n";
     if (still < n) {
-      out += " — " + std::to_string(n - still) +
-             " resolved, which is replication lag rather than drift";
+      // The distinction the whole watermark wait exists for. A destination that
+      // was merely behind and one that is wrong produce the same first pass; only
+      // having watched the watermark cover the scan-start position tells them
+      // apart, and claiming otherwise on a timer is how a tool earns being muted.
+      out += "  " + std::to_string(n - still) +
+             (recheck->watermark_confirmed
+                  ? " resolved — transient (replication lag)\n"
+                  : " resolved between the two reads, which does not say why\n");
     }
-    out += "\n";
+    if (still > 0) {
+      out += "  " + std::to_string(still) +
+             (recheck->watermark_confirmed
+                  ? " still differing after the destination caught up — drift\n"
+                  : " still differing\n");
+    }
   }
 
   out += "\n";
@@ -407,8 +427,13 @@ std::string render_compare_json(const CompareStats& stats, const SchemaDiff& dif
   out += "  \"sample_only_right\": " + keys_json(stats.sample_only_right) + ",\n";
   out += "  \"sample_differing\": " + keys_json(stats.sample_differing) + ",\n";
   if (recheck.has_value()) {
-    out += "  \"recheck\": {\"rechecked\": " + std::to_string(recheck->first) +
-           ", \"still_differing\": " + std::to_string(recheck->second) + "},\n";
+    // `watermark_confirmed` is in the payload because it changes what the other two
+    // numbers mean, and a consumer that alerts on `still_differing` needs to know
+    // whether "resolved" was a proof or a timer.
+    out += "  \"recheck\": {\"rechecked\": " + std::to_string(recheck->rechecked) +
+           ", \"still_differing\": " + std::to_string(recheck->still_differing) +
+           ", \"watermark_confirmed\": " +
+           (recheck->watermark_confirmed ? "true" : "false") + "},\n";
   }
   out += "  \"explained\": [\n";
   for (std::size_t i = 0; i < explained.size(); ++i) {

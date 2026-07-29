@@ -200,7 +200,20 @@ struct RecoveryConfig {
   // stops with the remediation and leaves it to an operator. Rebuilding destroys
   // nothing — each table's previous copy is kept aside (invariant 6) — which is
   // what makes the automatic choice the safe default.
+  //
+  // The default below is the Postgres-sink one. It is downgraded to "fail" at
+  // load for any other sink, because rebuilding means COPYing into a Postgres
+  // destination and an object store has no table to rebuild in place. An
+  // explicit "resnapshot" on such a sink is a config error rather than a silent
+  // downgrade — that is an operator relying on a recovery they do not have, and
+  // the time to find out is not while the slot is already gone.
   std::string on_slot_invalidation = "resnapshot";
+  // Whether the file actually said so. The default has to depend on the sink —
+  // rebuilding needs a Postgres destination to COPY into, so it is not available
+  // to an object store — and a config that never asked for `resnapshot` must not
+  // be refused for the default it did not choose. An EXPLICIT one still is,
+  // because that is an operator believing in a recovery they do not have.
+  bool on_slot_invalidation_explicit = false;
 };
 
 // Reconciliation (DESIGN §17.9). Every field is optional: with no [recon]

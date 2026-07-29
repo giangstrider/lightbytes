@@ -45,7 +45,18 @@ HttpServerResponse fail(int status, std::string_view message, std::string_view c
 HttpServerResponse from_error(const Error& e) {
   // A control-plane failure keeps its taxonomy class in the payload so a client
   // can react the way a script reacts to the exit code.
-  const int status = e.cls == ErrorClass::config ? 400 : 500;
+  //
+  // The three-way split matters to whoever is watching `serve` itself. A source
+  // or sink that is down is **503**, not 500: the control plane answered the
+  // question correctly and the answer is "that thing is unreachable". Reporting
+  // it as an internal error makes an ordinary database outage page whoever owns
+  // the control plane, which is the wrong person.
+  int status = 500;
+  if (e.cls == ErrorClass::config) {
+    status = 400;
+  } else if (e.cls == ErrorClass::source_connectivity || e.cls == ErrorClass::sink_connectivity) {
+    status = 503;
+  }
   return fail(status, e.message, to_string(e.cls));
 }
 
@@ -662,10 +673,14 @@ HttpServerResponse Api::capabilities(const HttpServerRequest& req) {
   }
 
   const bool duckdb = recon::DuckDb::available();
+  // Parquet is unconditional now: it has a built-in reader, so it is available
+  // on the static binary that can dlopen nothing. What DuckDB still adds is
+  // json/xlsx/iceberg, plus the Parquet shapes the built-in reader refuses
+  // rather than guesses at.
   std::string endpoints = q("postgres") + "," + q("mysql") + "," + q("clickhouse") + "," +
-                          q("csv") + "," + q("tsv");
+                          q("csv") + "," + q("tsv") + "," + q("parquet");
   if (duckdb) {
-    endpoints += "," + q("parquet") + "," + q("json") + "," + q("xlsx") + "," + q("iceberg");
+    endpoints += "," + q("json") + "," + q("xlsx") + "," + q("iceberg");
   }
 
   std::string body = "{";
@@ -677,8 +692,9 @@ HttpServerResponse Api::capabilities(const HttpServerRequest& req) {
   body += q("sinks") + ":[" + sinks + "],";
   body += q("recon_endpoints") + ":[" + endpoints + "],";
   body += kb("duckdb", duckdb) + ",";
-  body += kv("duckdb_note", duckdb ? "file and object-store endpoints available"
-                                   : "libduckdb not loadable here: csv and tsv only");
+  body += kv("duckdb_note", duckdb
+                                ? "file and object-store endpoints available"
+                                : "libduckdb not loadable here: csv, tsv and parquet only");
   return HttpServerResponse::json(200, body + "}");
 }
 

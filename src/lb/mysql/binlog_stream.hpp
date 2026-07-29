@@ -53,9 +53,7 @@ class BinlogStream {
   //
   // 24 bits of sequence (MySQL refuses past 999999) over 40 bits of offset (max
   // max_binlog_size is 1 GiB, so 1 TiB of headroom).
-  std::uint64_t ordinal() const {
-    return (static_cast<std::uint64_t>(file_sequence_) << 40) | (position_ & ((1ULL << 40) - 1));
-  }
+  std::uint64_t ordinal() const;
 
  private:
   explicit BinlogStream(Conn conn) : conn_(std::move(conn)) {}
@@ -75,6 +73,19 @@ class BinlogStream {
 // two positions from different files. A name with no numeric suffix yields 0, which
 // keeps ordering total (everything unnamed sorts first) rather than throwing.
 std::uint32_t binlog_file_sequence(std::string_view file);
+
+// The one place a file sequence and an offset become an orderable position.
+//
+// It was open-coded in four: the stream, the snapshot's handoff, the resync's, and —
+// not at all — `status`, which stored a bare within-file OFFSET in the same field the
+// Postgres path fills with an end-of-log position. Nothing compared the two yet, so it
+// was latent; the moment anything did, it would have been the fourth instance of "a
+// position is a number plus the space it lives in". A named function is what stops the
+// fifth.
+std::uint64_t binlog_ordinal(std::uint32_t file_sequence, std::uint64_t offset);
+inline std::uint64_t binlog_ordinal(std::string_view file, std::uint64_t offset) {
+  return binlog_ordinal(binlog_file_sequence(file), offset);
+}
 
 // The COM_BINLOG_DUMP_GTID body, exposed for testing: it is fiddly, and a wrong
 // offset makes the server either refuse or silently send from the wrong place.

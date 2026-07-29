@@ -390,8 +390,10 @@ on a healthy pipeline, which is the failure mode that gets a tool muted.
 | **R1** | ✅ shipped | The endpoint seam (`recon/endpoint.hpp`), `describe_relation` for Postgres, MySQL and ClickHouse, `inspect` (`--list`, `--json`), and `recon schema` with the dual interchange/comparability verdicts of §17.3, name mapping, key override, column exclusion and the 0/21/22 exit codes. No data is read. 57 unit tests plus `run_recon_schema_rig.sh` on PG13 and PG17 against live Postgres, MySQL 8.0 **and** ClickHouse 24.3 — every endpoint executed, none merely reasoned about — which is what found the two bugs below. Endpoints are reachable as `--left`/`--right` URIs with no config file at all, and default to the configured pipeline's source and sink when a config exists |
 | **R2** | ✅ shipped | Canonical rendering (§17.4) and the merge-join engine (§17.5): `recon keys`, `recon rows`, `recon all`, `--explain`, `--where`, `--page`, `--recheck`, kind-aware key ordering, and keyset pagination that is index-served, resumable and shardable. Constant memory: only the differing keys are materialised, bounded by `--max-diffs`. Gated on `run_recon_canonical_rig.sh`, where one hostile fixture in Postgres, MySQL and ClickHouse must produce identical digests **and** match a rendering computed independently in Python; plus `run_recon_data_rig.sh` on PG13 and PG17, which replicates a table with the real pipeline, requires recon to find nothing, then damages the destination three ways and requires exactly those keys in exactly those categories. Both verified non-vacuous by sabotage. Three bugs found — see `docs/STATUS.md` |
 | **R3** | ✅ shipped | `recon metrics`: `count`, `distinct`, `nulls`, and `sum`/`min`/`max` on numeric columns, plus declared `[[recon.metric]]` query pairs with `exact` / `tolerance:<n>` / `pct:<n>`. Aggregates are computed in a subquery aliased back to the column's own name, so the *existing* canonical expression applies to the result unchanged rather than growing a second rendering path that could drift. Result sets are sorted locally, so an unordered `GROUP BY` on two engines is not mistaken for a difference. A custom metric requires `Capabilities::arbitrary_sql` and is reported as skipped rather than silently dropped — a check the operator believes they have and does not is the failure mode. Rig phases 10–12 |
-| **R4** | 🟧 partial | **CSV/TSV shipped.** RFC 4180 read by record rather than by line (a quoted field holds the record separator), NULL distinguished from the empty string by whether the field was quoted — which is exactly how Postgres' own export writes them — and schema adoption, because a CSV has no types and inferring them is how `00123` comes to be compared against `123`. Verified by exporting a Postgres table to CSV and requiring the table and its own export to compare identical, which is what holds the second (C++) implementation of §17.4 to the first (SQL) one. `--keyless` compares as multisets, ordering by the row digest itself, and both it and the file endpoints sort through an **external merge sort** that spills to `$TMPDIR` — peak memory is the budget, not the input. **Parquet, JSON/NDJSON and xlsx arrive via R5's DuckDB reader** rather than a hand-rolled decoder; a native Parquet reader is still worth building for the static musl artifact, which cannot `dlopen` (see §17.8) |
+| **R4** | 🟧 partial | **CSV/TSV shipped, and Parquet no longer needs DuckDB.** A `parquet://` URI now reads through the project's own `format::ParquetReader` — the one built for the Iceberg sink and verified against pyarrow and Spark — so the **fully static musl artifact, which cannot `dlopen` anything, can reconcile Parquet**, including the S3 sink's own output. It streams one row group at a time into the spilling sort, reports the file's real types (splitting `timestamp` from `timestamptz` on `isAdjustedToUTC`), and inherits the reader's refusals by name. What it cannot read — SNAPPY, dictionary encoding, nested schemas — falls back to DuckDB on a dynamic build, saying on stderr why, and stays a named refusal on a static one. Rig phases 23b–23e, including that the two readers agree on one file and that phase 23b really used the built-in one. The original R4 note follows: |
+| | | **CSV/TSV.** RFC 4180 read by record rather than by line (a quoted field holds the record separator), NULL distinguished from the empty string by whether the field was quoted — which is exactly how Postgres' own export writes them — and schema adoption, because a CSV has no types and inferring them is how `00123` comes to be compared against `123`. Verified by exporting a Postgres table to CSV and requiring the table and its own export to compare identical, which is what holds the second (C++) implementation of §17.4 to the first (SQL) one. `--keyless` compares as multisets, ordering by the row digest itself, and both it and the file endpoints sort through an **external merge sort** that spills to `$TMPDIR` — peak memory is the budget, not the input. **Parquet, JSON/NDJSON and xlsx arrive via R5's DuckDB reader** rather than a hand-rolled decoder; a native Parquet reader is still worth building for the static musl artifact, which cannot `dlopen` (see §17.8) |
 | **R5** | ✅ shipped (dynamic builds) | DuckDB `dlopen`'d through its stable C API — it brings Parquet, JSON/NDJSON, xlsx **and Iceberg**, the last reading the table the Iceberg sink itself wrote, credentials and endpoint taken from the `[sink.iceberg]` block so a configured pipeline reconciles with no extra setup — — ~200 lines of function-pointer loading, no build-time or CI dependency, one artifact per platform. It brings Parquet, JSON/NDJSON and xlsx. **DuckDB is a reader, not a compute engine**: every value is cast to VARCHAR in SQL and the canonicalisation, digest and sort all happen locally through the same `local_scan` the CSV reader uses, so no fourth SQL dialect had to be written or verified. `--emit-repair-sql` prints statements and never runs them. Rig-verified against Parquet on macOS with DuckDB 1.5.5, including that the built-in and DuckDB CSV readers agree on the same file. **Still unverified: static-musl linkage** — and a static binary cannot `dlopen` at all, so that artifact keeps only the built-in csv/tsv reader |
+| **R6** | ✅ shipped | Comparing against a live pipeline (§17.7), the part R2 left as a guessed sleep: `--at-rest`, `--on-lag recheck` as a real watermark wait, and a `REPEATABLE READ READ ONLY` scan per side, on by default. The verdict is now tied to its evidence — `transient (replication lag)` appears only when the watermark was observed to reach the position captured at scan start, and a timed `--recheck` makes the weaker claim it can support. Rig phases 35–41, and each half constrains the other: lag must be reported as lag *and* real damage must not be excused as lag. The snapshot is released before the recheck, which is asserted by requiring a change made after one scan to be visible to the next |
 
 ### Control plane (decided 2026-07-28)
 
@@ -404,7 +406,8 @@ in §18. One verb, `serve`, and two clients of the API it exposes.
 | **C2** | ✅ shipped | The job supervisor: `posix_spawn` into its own process group, output pumped off both pipes and line-capped into the store, `waitpid(WNOHANG)` reaping from the loop rather than a `SIGCHLD` handler (a SQLite lock taken from a signal handler is a deadlock waiting for a quiet afternoon), SIGTERM-then-SIGKILL with the escalation sent to the group, a bounded drain so a grandchild holding the pipe cannot leave a dead job displayed as running, and `(pid, start_tick)` adoption so a reused pid is never mistaken for a job |
 | **C3** | ✅ shipped | The API of §18.5, `serve`, and the `jobs`/`start`/`stop`/`pipelines` CLI clients. `run_control_rig.sh` covers 13 phases against a live PG17, including both kill directions. Exit code **23 `control_unreachable`** appended to the taxonomy: nothing is wrong with the pipeline, there is simply no `serve` listening |
 | **C4** | ✅ shipped | The dashboard (§18.7): one HTML file, vanilla JS, no npm and no CDN, embedded into the binary by a CMake step so there is no "install the web assets" phase. **Two sections — ingestion and reconciliation — as peers**, sharing one job history. What it offers is read from `/api/capabilities` rather than hardcoded, so a sink added to `Config::sink_table()` or a DuckDB that will not load on this machine both show up honestly. Its render path is exercised against the rig's own live payloads; its *appearance* is still unverified — see `docs/STATUS.md` |
-| **C5** | ⬜ not started | The control rig across PG 14–16 (13 and 17 are done) and against a MySQL source; a browser pass over the dashboard; recon result shapes rendered per mode rather than by recognising common keys |
+| **C5** | ✅ shipped | The control rig across the whole PG matrix in CI, plus `run_mysql_control_rig.sh` — `serve` supervising a **non-Postgres** pipeline, which turns "nothing in `serve` is source-specific" from an argument into evidence. Its own assertions are the ones only a MySQL source can make: status must not leak Postgres slot vocabulary for a binlog, and a killed job must resume from the GTID set. And a **browser pass**: `tools/browser_check.js` drives the dashboard in headless Chrome over the DevTools protocol, no npm, asserting layout, both colour schemes, the tab and Output click paths, the `.hidden` toggles, and that the page requests nothing off loopback. Three bugs on its first run, all of which left the DOM exactly as the node-level check saw it — see `docs/STATUS.md` |
+| **C6** | ⬜ not started | Recon result shapes rendered per mode rather than by recognising common keys |
 
 Warehouse endpoints (Snowflake, BigQuery, Databricks) inherit the EXPERIMENTAL
 banner their sinks carry — a recon endpoint against an account nobody has is no
@@ -766,13 +769,41 @@ deliberately runs against two bare URIs with no pipeline at all. The failure mod
 worth guarding is a recheck that forgives everything, so the data rig rechecks a
 difference that is genuinely permanent and asserts it is still reported.
 
-**Still to build:** `--on-lag recheck` as a watermark wait — read the sink's
-watermark, wait for it to pass the source position observed at scan start, and
-label the resolved differences `transient (replication lag)` against `drift`.
-Plus `--at-rest`, which refuses to run unless the pipeline is caught up, for
-anyone who would rather have no answer than a qualified one. A Postgres left side
-does not yet run its scan inside one `REPEATABLE READ` transaction either, so
-neither side is currently self-consistent against a moving table.
+**Shipped since:** `--on-lag recheck` as a watermark wait, `--at-rest`, and the
+`REPEATABLE READ` scan. All three are rig-verified in `run_recon_data_rig.sh`
+phases 35–41.
+
+`--on-lag recheck` captures the source's end position *before* the scan, then
+after it waits (bounded by `--lag-timeout`, 60s) for the sink watermark to reach
+that position. Everything that existed at scan start is then durably applied, by
+invariant 1, so a difference that survives is drift and one that resolved was
+lag. The report says which, and — the part that matters — **only says
+`transient (replication lag)` when the watermark was actually observed to
+arrive**. A plain `--recheck` still exists and still sleeps for a guessed number
+of seconds; it now makes the weaker claim its evidence supports, because "the
+difference went away while I was asleep" is not the same statement.
+`watermark_confirmed` is in the `--json` payload for the same reason: it changes
+what the other two numbers mean.
+
+`--at-rest` refuses to compare at all until the watermark covers the source's
+end, exiting **22** (`could not tell you`) rather than 21, having compared
+nothing. Its precondition is real and is stated in the refusal: it waits for the
+end of the source's *log*, so it needs a pipeline that is running, and on an idle
+publication it needs the heartbeat (§6.3) — a stopped pipeline never arrives
+however long the timeout, and saying so is the difference between a usable
+message and a stuck operator.
+
+Both read the destination's watermark, so both need a pipeline; against two bare
+`--left`/`--right` URIs they refuse by name rather than doing nothing quietly.
+
+The scan now runs inside one `REPEATABLE READ READ ONLY` transaction per side
+(`IEndpoint::begin_consistent_scan`), **on by default**, with
+`--no-consistent-scan` to opt out for a very large table where holding the
+transaction open costs more vacuum delay than the operator wants. Two rules with
+teeth: the snapshot is released before any recheck — a recheck inside the same
+snapshot re-reads the same bytes and can only ever answer "still differing",
+which would make the whole lag verdict a constant — and `--explain` stays inside
+it, so it names the values the comparison actually saw.
 
 ### 17.8 File endpoints, and where DuckDB sits
 

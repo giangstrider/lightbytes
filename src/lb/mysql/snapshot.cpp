@@ -299,8 +299,7 @@ std::expected<SnapshotStats, Error> run_snapshot(const Config& cfg, const Snapsh
     if (!facts) return std::unexpected(facts.error());
     consistent_gtids = facts->gtid_executed;
     consistent_ordinal =
-        (static_cast<std::uint64_t>(binlog_file_sequence(facts->current_file)) << 40) |
-        (facts->current_position & ((1ULL << 40) - 1));
+        binlog_ordinal(facts->current_file, facts->current_position);
     return {};
   };
 

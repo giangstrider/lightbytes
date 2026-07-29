@@ -728,6 +728,7 @@ struct Annotation {
   std::int32_t logical = -1;   // LogicalType union member id; -1 means absent
   std::int32_t time_unit = 0;  // TimeUnit union member id: 1 millis, 2 micros, 3 nanos
   bool int_signed = true;
+  bool utc_adjusted = false;   // TimestampType.isAdjustedToUTC: instant, not wall clock
 };
 
 // ConvertedType values this reader cannot render faithfully, by name. Refusing is the whole
@@ -1255,6 +1256,15 @@ std::expected<void, Error> ParquetReader::parse_footer() {
                         auto b = r.read_bool(tf->type);
                         if (!b) return std::unexpected(b.error());
                         el.ann.int_signed = *b;
+                      } else if (member->id == 8 && tf->id == 1) {
+                        // TimestampType.isAdjustedToUTC — the only thing that distinguishes an
+                        // instant from a wall clock, and it is not in `ColumnType` because the
+                        // writer emits one shape. A reader that drops it makes a naive
+                        // timestamp and a `timestamptz` look like the same column, which is a
+                        // difference reconciliation exists to report rather than absorb.
+                        auto b = r.read_bool(tf->type);
+                        if (!b) return std::unexpected(b.error());
+                        el.ann.utc_adjusted = *b;
                       } else if (member->id != 10 && tf->id == 2) {
                         // TimeUnit, itself a union whose member id is the unit.
                         if (tf->type != WireType::kStruct) {
@@ -1454,6 +1464,7 @@ std::expected<void, Error> ParquetReader::parse_footer() {
     spec.scale = el.scale;
     spec.field_id = el.field_id;
     spec.required = el.repetition == kRepetitionRequired;
+    spec.utc_adjusted = el.ann.utc_adjusted;
     columns_.push_back(std::move(spec));
     layout_.push_back(Layout{.physical = el.physical, .type_length = el.type_length});
   }
@@ -1736,33 +1747,50 @@ std::expected<std::vector<std::optional<std::string>>, Error> ParquetReader::rea
 }
 
 std::expected<std::vector<std::vector<std::optional<std::string>>>, Error>
-ParquetReader::read_all() {
-  std::vector<std::vector<std::optional<std::string>>> rows;
-  for (const auto& group : row_groups_) {
-    std::vector<std::vector<std::optional<std::string>>> cols;
-    cols.reserve(columns_.size());
-    for (std::size_t c = 0; c < columns_.size(); ++c) {
-      auto values = read_column(columns_[c], layout_[c], group[c]);
-      if (!values) return std::unexpected(values.error());
-      cols.push_back(std::move(*values));
-    }
-    // Every column in a row group must carry the same number of values. They can only differ if
-    // a level section desynchronised from its values, which is exactly the failure that
-    // otherwise reads as shifted data.
-    for (std::size_t c = 1; c < cols.size(); ++c) {
-      if (cols[c].size() != cols[0].size()) {
-        return bad_file("columns in one row group disagree about the row count: '" +
-                        columns_[0].name + "' has " + std::to_string(cols[0].size()) + ", '" +
-                        columns_[c].name + "' has " + std::to_string(cols[c].size()));
-      }
-    }
-    for (std::size_t i = 0; i < (cols.empty() ? 0 : cols[0].size()); ++i) {
-      std::vector<std::optional<std::string>> row;
-      row.reserve(cols.size());
-      for (const auto& col : cols) row.push_back(col[i]);
-      rows.push_back(std::move(row));
+ParquetReader::read_row_group(std::size_t index) {
+  if (index >= row_groups_.size()) {
+    return bad_file("row group " + std::to_string(index) + " was asked for in a file with " +
+                    std::to_string(row_groups_.size()));
+  }
+  const auto& group = row_groups_[index];
+  std::vector<std::vector<std::optional<std::string>>> cols;
+  cols.reserve(columns_.size());
+  for (std::size_t c = 0; c < columns_.size(); ++c) {
+    auto values = read_column(columns_[c], layout_[c], group[c]);
+    if (!values) return std::unexpected(values.error());
+    cols.push_back(std::move(*values));
+  }
+  // Every column in a row group must carry the same number of values. They can only differ if
+  // a level section desynchronised from its values, which is exactly the failure that
+  // otherwise reads as shifted data.
+  for (std::size_t c = 1; c < cols.size(); ++c) {
+    if (cols[c].size() != cols[0].size()) {
+      return bad_file("columns in one row group disagree about the row count: '" +
+                      columns_[0].name + "' has " + std::to_string(cols[0].size()) + ", '" +
+                      columns_[c].name + "' has " + std::to_string(cols[c].size()));
     }
   }
+  std::vector<std::vector<std::optional<std::string>>> rows;
+  for (std::size_t i = 0; i < (cols.empty() ? 0 : cols[0].size()); ++i) {
+    std::vector<std::optional<std::string>> row;
+    row.reserve(cols.size());
+    for (const auto& col : cols) row.push_back(col[i]);
+    rows.push_back(std::move(row));
+  }
+  return rows;
+}
+
+std::expected<std::vector<std::vector<std::optional<std::string>>>, Error>
+ParquetReader::read_all() {
+  std::vector<std::vector<std::optional<std::string>>> rows;
+  for (std::size_t g = 0; g < row_groups_.size(); ++g) {
+    auto group = read_row_group(g);
+    if (!group) return std::unexpected(group.error());
+    rows.insert(rows.end(), std::make_move_iterator(group->begin()),
+                std::make_move_iterator(group->end()));
+  }
+  // The whole-file check stays here rather than moving down: one row group's count is not
+  // knowable from the footer's total, so only the caller that read every group can make it.
   if (static_cast<std::int64_t>(rows.size()) != rows_) {
     return bad_file("its footer declares " + std::to_string(rows_) + " rows but the pages hold " +
                     std::to_string(rows.size()));

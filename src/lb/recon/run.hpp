@@ -26,6 +26,29 @@ struct Options {
   std::size_t page = 10000;    // rows per round trip; memory is O(this)
   std::string where;           // shared predicate, applied verbatim to both sides
   int recheck_after = -1;      // seconds; <0 disables the second look
+
+  // Comparing against a live pipeline (DESIGN §17.7). Both read the DESTINATION's
+  // watermark, so both need a pipeline rather than two bare URIs, and both refuse by
+  // name when there is none.
+  //
+  // `at_rest` — refuse to compare at all unless the destination has already applied
+  // everything that existed at the source when we looked. For anyone who would rather
+  // have no answer than a qualified one.
+  bool at_rest = false;
+  // `on_lag_recheck` — compare anyway, then wait for the watermark to reach the source
+  // position captured at scan start and re-read the differing keys. What resolves was
+  // lag; what survives is drift. This is the condition `--recheck`'s sleep was
+  // guessing at.
+  bool on_lag_recheck = false;
+  int lag_timeout = 60;  // seconds to wait for the watermark, for either of the above
+
+  // Pin one snapshot per side for the length of the scan, where the engine can.
+  // ON by default: a keyset scan is many round trips, and without it a row that
+  // moves between two of them is read twice or not at all — reported as a
+  // difference that is not there. Off is a deliberate trade for a very large
+  // table, where the open transaction holds back vacuum on the source for longer
+  // than the operator wants.
+  bool consistent_scan = true;
   // Compare as multisets, with no key at all. Answers "the same rows?" exactly
   // and names differing rows by content rather than by identity.
   bool keyless = false;

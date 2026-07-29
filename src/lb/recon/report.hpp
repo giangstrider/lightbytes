@@ -36,8 +36,19 @@ std::vector<ExplainedRow> explain_rows(
     const std::vector<std::vector<std::optional<std::string>>>& left,
     const std::vector<std::vector<std::optional<std::string>>>& right);
 
-// rechecked / still-differing, when a second look ran.
-using RecheckResult = std::optional<std::pair<std::size_t, std::size_t>>;
+// What a second look found, when one ran.
+struct RecheckOutcome {
+  std::size_t rechecked = 0;
+  std::size_t still_differing = 0;
+  // True only when the destination's watermark was OBSERVED to reach the source
+  // position captured at scan start (`--on-lag recheck`). That is the only thing that
+  // licenses calling a resolved difference "replication lag": under `--recheck`'s
+  // guessed sleep, "resolved" means no more than "changed between two reads", and
+  // reporting the stronger claim there would be the tool telling an operator a
+  // destination is healthy on the strength of a timer.
+  bool watermark_confirmed = false;
+};
+using RecheckResult = std::optional<RecheckOutcome>;
 
 std::string render_compare(const CompareStats& stats, const SchemaDiff& diff,
                            const std::string& left_label, const std::string& right_label,

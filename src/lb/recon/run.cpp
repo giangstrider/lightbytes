@@ -13,6 +13,7 @@
 #include "lb/recon/diff_writer.hpp"
 #include "lb/recon/metrics.hpp"
 #include "lb/recon/endpoint.hpp"
+#include "lb/recon/lag.hpp"
 #include "lb/recon/scan.hpp"
 #include "lb/recon/report.hpp"
 #include "lb/recon/schema_diff.hpp"
@@ -383,6 +384,68 @@ int run_data_compare(const Config& cfg, const Options& opts, Mode mode) {
     return exit_code(ErrorClass::recon_incomparable);
   }
 
+  // --------------------------------------------- comparing against a live pipeline
+  //
+  // Both policies read the DESTINATION's watermark, so both need a pipeline rather
+  // than two bare URIs. Refusing by name beats doing nothing quietly: a flag that
+  // appears to be in force and is not is worse than one that is rejected.
+  const bool live = has_pipeline(cfg, opts.left_uri, opts.right_uri);
+  if ((opts.at_rest || opts.on_lag_recheck) && !live) {
+    std::fprintf(stderr,
+                 "%s reads the destination's watermark, which needs a configured "
+                 "pipeline — two bare --left/--right URIs have no sink to ask.\n",
+                 opts.at_rest ? "--at-rest" : "--on-lag recheck");
+    return exit_code(ErrorClass::config);
+  }
+
+  // The source position observed BEFORE the scan. Everything that existed at the
+  // source when we looked is covered once the watermark reaches this, and nothing
+  // weaker licenses the conclusion "what still differs is drift".
+  std::uint64_t scan_start_position = 0;
+  if (live && (opts.at_rest || opts.on_lag_recheck)) {
+    auto point = read_pipeline_point(cfg);
+    if (!point) {
+      report_error(point.error());
+      return exit_code(point.error().cls);
+    }
+    scan_start_position = point->source_end;
+    if (opts.at_rest) {
+      auto waited = wait_for_watermark(cfg, scan_start_position, opts.lag_timeout);
+      if (!waited) {
+        report_error(waited.error());
+        return exit_code(waited.error().cls);
+      }
+      if (!waited->caught_up) {
+        // 22, not 21: nothing was compared, so this is "could not tell you"
+        // rather than "found differences". Collapsing the two is the distinction
+        // DESIGN §17.9 exists to protect — a monitoring script that cannot
+        // separate them will treat this as drift exactly once.
+        std::fprintf(
+            stderr,
+            "--at-rest: the destination has not caught up after %ds.\n"
+            "  source end     %s\n"
+            "  sink watermark %s\n"
+            "Nothing was compared.\n"
+            "\n"
+            "This waits for the watermark to reach the END OF THE SOURCE'S LOG, so it "
+            "needs a pipeline that is actually running — a stopped one never arrives, "
+            "however long the timeout. On an idle publication it also needs the "
+            "heartbeat (§6.3): without it the watermark does not advance past WAL that "
+            "carries nothing of ours, and this waits forever for a pipeline with "
+            "nothing to do.\n"
+            "Otherwise: --lag-timeout N to wait longer, or --on-lag recheck to compare "
+            "anyway and have the differences classified.\n",
+            waited->waited_seconds, waited->last.source_end_text.c_str(),
+            waited->last.sink_watermark_text.c_str());
+        return exit_code(ErrorClass::recon_incomparable);
+      }
+      // Re-read: waiting moved time forward, and what matters for the scan about to
+      // start is the position it is about to see.
+      auto now = read_pipeline_point(cfg);
+      if (now) scan_start_position = now->source_end;
+    }
+  }
+
   if (opts.print_sql) {
     auto ls = build_scan_sql(p.diff.left.engine, p.left_plan, {}, opts.page);
     auto rs = build_scan_sql(p.diff.right.engine, p.right_plan, {}, opts.page);
@@ -400,13 +463,36 @@ int run_data_compare(const Config& cfg, const Options& opts, Mode mode) {
     return 0;
   }
 
+  // One snapshot per side for the length of the scan. A keyset scan is many round
+  // trips, so without this a row that moves across a page boundary between two of
+  // them is read twice or not at all — and the report calls that a difference.
+  // Released explicitly below, BEFORE any recheck: a recheck inside the same
+  // snapshot re-reads the same bytes and can only ever say "still differing".
+  if (opts.consistent_scan) {
+    if (auto r = p.left->begin_consistent_scan(); !r) {
+      report_error(r.error());
+      return exit_code(r.error().cls);
+    }
+    if (auto r = p.right->begin_consistent_scan(); !r) {
+      p.left->end_consistent_scan();
+      report_error(r.error());
+      return exit_code(r.error().cls);
+    }
+  }
+  const auto release_snapshots = [&] {
+    p.left->end_consistent_scan();
+    p.right->end_consistent_scan();
+  };
+
   auto lc = p.left->scan(p.left_plan);
   if (!lc) {
+    release_snapshots();
     report_error(lc.error());
     return exit_code(lc.error().cls);
   }
   auto rc = p.right->scan(p.right_plan);
   if (!rc) {
+    release_snapshots();
     report_error(rc.error());
     return exit_code(rc.error().cls);
   }
@@ -420,12 +506,14 @@ int run_data_compare(const Config& cfg, const Options& opts, Mode mode) {
     const auto fmt = diff_format_from_string(opts.out_format);
     if (!fmt) {
       std::fprintf(stderr, "unknown --out-format '%s' (csv, ndjson)\n", opts.out_format.c_str());
+      release_snapshots();
       return exit_code(ErrorClass::config);
     }
     std::vector<std::string> key_names;
     for (const auto& c : p.left_plan.key_columns) key_names.push_back(c.name);
     auto w = DiffWriter::create(opts.out_path, *fmt, std::move(key_names));
     if (!w) {
+      release_snapshots();
       report_error(w.error());
       return exit_code(w.error().cls);
     }
@@ -466,15 +554,18 @@ int run_data_compare(const Config& cfg, const Options& opts, Mode mode) {
   auto stats = merge_compare(**lc, **rc, p.left_plan.key_columns, opts.max_diffs, opts.keyless,
                              writer ? &sink : nullptr);
   if (!stats) {
+    release_snapshots();
     report_error(stats.error());
     return exit_code(stats.error().cls);
   }
   if (writer) {
     if (auto r = flush_values(); !r) {
+      release_snapshots();
       report_error(r.error());
       return exit_code(r.error().cls);
     }
     if (auto r = writer->finish(); !r) {
+      release_snapshots();
       report_error(r.error());
       return exit_code(r.error().cls);
     }
@@ -502,9 +593,41 @@ int run_data_compare(const Config& cfg, const Options& opts, Mode mode) {
     }
   }
 
-  std::optional<std::pair<std::size_t, std::size_t>> recheck;
-  if (opts.recheck_after >= 0 && stats->differences() > 0) {
-    if (opts.recheck_after > 0) {
+  // Everything above belongs to the scan's snapshot — including --explain, which
+  // must name the values the comparison actually saw rather than whatever is there
+  // by the time it asks. Everything below is a SECOND look and has to see the table
+  // as it is now, so the snapshot ends here and not one line later.
+  release_snapshots();
+
+  RecheckResult recheck;
+  bool watermark_confirmed = false;
+  const bool second_look = opts.recheck_after >= 0 || opts.on_lag_recheck;
+  if (second_look && stats->differences() > 0) {
+    if (opts.on_lag_recheck) {
+      // The watermark wait DESIGN §17.7 describes, rather than `--recheck`'s guessed
+      // sleep. Sleep too little and lag reads as drift; too long and it is dead time.
+      // The condition is exact, so neither happens.
+      std::fprintf(stderr, "waiting for the destination to reach the source position "
+                           "observed at scan start (up to %ds)…\n", opts.lag_timeout);
+      auto waited = wait_for_watermark(cfg, scan_start_position, opts.lag_timeout);
+      if (!waited) {
+        report_error(waited.error());
+        return exit_code(waited.error().cls);
+      }
+      watermark_confirmed = waited->caught_up;
+      if (waited->caught_up) {
+        std::fprintf(stderr, "  caught up after %ds; anything still differing is drift\n",
+                     waited->waited_seconds);
+      } else {
+        // Said out loud. Without it the recheck below would read as a drift verdict
+        // when it is really "the destination never caught up, so I cannot tell you".
+        std::fprintf(stderr,
+                     "  NOT caught up after %ds (watermark %s, source end %s). What "
+                     "follows cannot separate lag from drift.\n",
+                     waited->waited_seconds, waited->last.sink_watermark_text.c_str(),
+                     waited->last.source_end_text.c_str());
+      }
+    } else if (opts.recheck_after > 0) {
       std::fprintf(stderr, "waiting %ds before the second look…\n", opts.recheck_after);
       std::this_thread::sleep_for(std::chrono::seconds(opts.recheck_after));
     }
@@ -513,7 +636,9 @@ int run_data_compare(const Config& cfg, const Options& opts, Mode mode) {
     keys.insert(keys.end(), stats->sample_only_right.begin(), stats->sample_only_right.end());
     if (keys.size() > opts.max_diffs) keys.resize(opts.max_diffs);
     if (auto r = recheck_keys(p, keys); r) {
-      recheck = std::make_pair(r->rechecked, r->still_differing);
+      recheck = RecheckOutcome{.rechecked = r->rechecked,
+                               .still_differing = r->still_differing,
+                               .watermark_confirmed = watermark_confirmed};
     }
   }
 

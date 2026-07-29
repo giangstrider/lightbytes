@@ -295,8 +295,7 @@ std::expected<std::unique_ptr<ResyncShadow>, Error> build_resync_shadow(
     auto facts = read_server_facts(*control);
     if (!facts) return std::unexpected(facts.error());
     const auto ordinal =
-        (static_cast<std::uint64_t>(binlog_file_sequence(facts->current_file)) << 40) |
-        (facts->current_position & ((1ULL << 40) - 1));
+        binlog_ordinal(facts->current_file, facts->current_position);
     return Position::mysql(ordinal, facts->gtid_executed);
   };
 

@@ -53,14 +53,24 @@ lightbytes inspect       one relation's schema (--side, --list, --json)
 lightbytes recon schema  compare two schemas (differences only; --all for the rest)
 lightbytes recon keys    membership by key, merge-joined in constant memory
 lightbytes recon rows    whole rows by digest (--explain names the columns)
+                         --at-rest / --on-lag recheck compare against a LIVE pipeline:
+                         wait for the sink watermark to reach the source position seen
+                         at scan start, then label what resolved as lag and what
+                         survived as drift. Both need a pipeline, not two bare URIs
                          --out FILE writes every difference; --max-diffs only bounds
                          what is printed, never what is written
 lightbytes recon metrics count/distinct/nulls/sum/min/max, plus declared queries
 lightbytes serve         control plane: dashboard + JSON API on 127.0.0.1:7644
 lightbytes jobs|start|stop   CLI clients of that same API
 
-Endpoints: postgres, mysql, clickhouse, csv/tsv built in, plus parquet, json,
-xlsx and **iceberg** when `libduckdb` can be `dlopen`'d. An `[sink.iceberg]`
+Endpoints: postgres, mysql, clickhouse, csv/tsv **and parquet** built in, plus
+json, xlsx and **iceberg** when `libduckdb` can be `dlopen`'d. `parquet://` reads
+through this project's own reader — the one built for the Iceberg sink — so the
+static musl binary, which cannot `dlopen` anything, can reconcile Parquet
+including the S3 sink's own output. Its scope is that reader's: flat schemas,
+PLAIN, uncompressed or zstd. SNAPPY (parquet-mr's and DuckDB's default) and
+dictionary encoding (pyarrow's default for strings) are refused **by name**, and
+fall back to DuckDB on a dynamic build with the reason on stderr. An `[sink.iceberg]`
 pipeline reconciles with no extra config: the bucket, prefix, namespace, table,
 endpoint and credentials all come from the sink block. A file has no types and no key concept,
 so it adopts the other side's — `parquet:///data/orders.parquet` against a table
@@ -136,9 +146,9 @@ Two tiers, and both matter:
   put loop-ordering assertions here and end-to-end equality in a rig.
 
 ```sh
-for r in check cdc snapshot ddl heartbeat resync invalidation upgrade s3 clickhouse recon_schema recon_data recon_canonical control; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
+for r in check cdc snapshot ddl heartbeat resync invalidation upgrade s3 clickhouse iceberg recon_schema recon_data recon_canonical control; do tests/integration/run_${r}_rig.sh ./build/lightbytes; done
 PG_VERSION=13 tests/integration/run_cdc_rig.sh ./build/lightbytes   # oldest supported
-for r in cdc snapshot purge resync; do tests/integration/run_mysql_${r}_rig.sh ./build/lightbytes; done
+for r in cdc snapshot purge resync control; do tests/integration/run_mysql_${r}_rig.sh ./build/lightbytes; done
 ```
 
 CI runs everything across PG 13/14/15/16/17, plus ASan/TSan, libFuzzer runs on
@@ -498,6 +508,43 @@ that the kill actually interrupted something.
   Alpine's `sqlite-static` ships `libsqlite3.a`. Note the imported target was renamed —
   `SQLite::SQLite3` up to CMake 3.30, `SQLite3::SQLite3` after — so `CMakeLists.txt` binds
   whichever exists; hard-coding either one breaks Alpine or macOS.
+- **A DOM-level check cannot see CSS, and the dashboard's bugs all lived there.**
+  Running the page's script under node proves its render functions survive real
+  payloads; it cannot see that `.hidden` (specificity 0-1-0) loses to
+  `label.field` (0-1-1) and hides nothing, that a grid item is `min-width: auto`
+  and so pushes the page wider than the viewport whatever `overflow-x` the panel
+  inside it declares, or that `prefers-color-scheme: dark` never matched. All
+  three shipped, none threw, and the class was added correctly every time. Use
+  `tests/integration/tools/browser_check.js` (headless Chrome over CDP, no npm)
+  and **look at the screenshots** — it writes them for that reason. Headless
+  Chrome also reports `prefers-color-scheme: dark` by default, so a run that does
+  not emulate a scheme explicitly measures dark twice and concludes the two are
+  identical.
+- **A position is a number plus the space it lives in — and `PipelineStatus` has
+  a field for each.** `current_wal_end` must be directly comparable to
+  `sink_watermark`, so for MySQL it is the packed `binlog_ordinal(file, offset)`
+  and not `SHOW MASTER STATUS`'s bare within-file offset. It held the offset for
+  a long time and nothing noticed, because nothing compared them; the first
+  consumer that did would have decided a rotating pipeline was ahead of its own
+  source. Fourth instance of this root cause.
+- **"Caught up" for recon means the watermark reached the END OF THE SOURCE'S
+  LOG, which needs a pipeline that is running.** `--at-rest` against a stopped
+  pipeline can never be satisfied: any WAL at all — a stray statement, autovacuum
+  — moves the end while nothing consumes it. That is correct behaviour and the
+  refusal says so, but a rig phase written as "stop the pipeline, then expect
+  --at-rest to pass" fails for that reason and looks like a product bug.
+- **Do not let a report claim more than its evidence.** `--recheck` sleeps for a
+  guessed number of seconds; a difference that resolves meanwhile has not been
+  shown to be replication lag. Only `--on-lag recheck`, which watches the
+  watermark reach the position captured at scan start, licenses that word — and
+  it is the word an operator uses to close an alert. `RecheckOutcome` carries
+  `watermark_confirmed` so the rendering cannot drift from the evidence.
+- **A consistent scan must be released before any recheck.** The Postgres scan
+  runs in one `REPEATABLE READ READ ONLY` transaction so a row moving across a
+  page boundary is not reported as a difference. A recheck inside that same
+  snapshot re-reads the same bytes and can only ever answer "still differing",
+  which silently turns the lag-versus-drift verdict into a constant. `--explain`
+  belongs *inside* it; everything after belongs outside.
 - **pgoutput's empty-transaction behaviour is version-dependent.** PG13/14 send
   Begin/Commit for a transaction with nothing published in it; PG15 started
   skipping them (and sends a keepalive instead). Anything that reasons about "the

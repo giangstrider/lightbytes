@@ -113,11 +113,32 @@ jobs:
       - name: Recon canonical rig — three engines and Python must agree (postgres:17 only)
         if: matrix.pg == 17
         run: tests/integration/run_recon_canonical_rig.sh ./build/lightbytes
+      # The dashboard's browser phase drives headless Chrome over the DevTools
+      # protocol. The runner image ships Chrome and node, and this asserts both
+      # rather than letting the phase skip: `browser_check.js` exits 0 when it
+      # cannot find a browser, which is right on a developer machine and wrong
+      # here — a check that quietly does nothing is one nobody is getting. Three
+      # dashboard bugs came out of its first run.
+      - name: The browser check must not be able to skip in CI
+        run: |
+          command -v node
+          for c in google-chrome google-chrome-stable chromium chromium-browser; do
+            command -v "$c" && exit 0
+          done
+          echo "::error::no Chrome on this runner; the dashboard browser check would skip"
+          exit 1
       # Runs across the whole matrix rather than on 17 only: `serve` spawns verbs
       # and reads their exit codes, so nothing in it *should* be version-specific
       # — which is an argument, and the matrix is the evidence.
       - name: Control rig — serve, supervise, kill both directions (postgres:${{ matrix.pg }})
         run: PG_VERSION=${{ matrix.pg }} tests/integration/run_control_rig.sh ./build/lightbytes
+      - name: Keep the dashboard screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-${{ matrix.pg }}
+          path: /tmp/lb-dashboard-shots*/*.png
+          if-no-files-found: ignore
 
       # Needs real history to check out the previous revision from, so it cannot
       # run on the default shallow clone.
@@ -148,6 +169,14 @@ jobs:
       - name: MySQL resync rig — live swap, concurrency guard, both lock modes
         if: matrix.pg == 17
         run: tests/integration/run_mysql_resync_rig.sh ./build/lightbytes
+      # `serve` is supposed to be source-agnostic — it spawns verbs and reads exit
+      # codes — and that was an argument rather than evidence until this ran. What
+      # only a MySQL source can show: status must speak the SOURCE's vocabulary (a
+      # binlog reserves nothing on our behalf, so `restart_lsn` here would be a
+      # lie), and a killed job must resume from the GTID set rather than an LSN.
+      - name: MySQL control rig — serve against a non-Postgres source
+        if: matrix.pg == 17
+        run: tests/integration/run_mysql_control_rig.sh ./build/lightbytes
 
   sanitize:
     strategy:

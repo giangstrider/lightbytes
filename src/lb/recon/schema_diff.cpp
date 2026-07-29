@@ -57,6 +57,13 @@ bool can_force_byte_order(EndpointKind kind) {
     case EndpointKind::clickhouse:
     case EndpointKind::csv:
     case EndpointKind::parquet:
+    // Iceberg is read through the same local scan as every other file endpoint —
+    // values come back as text and the sort happens here — so byte order is
+    // forced by construction. Missing from this switch since phase G, which
+    // `-Wall` reported and a `grep -E "error"` threw away; the fallthrough
+    // answered `false` and declared a perfectly comparable text key
+    // incomparable.
+    case EndpointKind::iceberg:
     case EndpointKind::duckdb: return true;
     case EndpointKind::snowflake:
     case EndpointKind::bigquery:

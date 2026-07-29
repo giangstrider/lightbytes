@@ -27,6 +27,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>lightbytes</title>
+<!--
+  Inline, because a browser asks for /favicon.ico on every load of every page
+  and the server has nothing to give it. A 404 per page load is noise in the
+  operator's log for something that is not wrong, and it is the one request this
+  page makes that it did not choose to make. A data: URI is not a network
+  request, so the "fetches nothing" claim survives.
+-->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%232d6a4f'/%3E%3Cpath d='M4 11.5V4.5h1.6v5.6H9V11.5zM10.2 4.5h1.6v7h-1.6z' fill='%23fff'/%3E%3C/svg%3E">
 <style>
   :root {
     --bg: #fbfbfa; --panel: #fff; --ink: #1a1a19; --muted: #6b6b66;
@@ -61,6 +69,11 @@
   }
   nav button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
   main { padding: 20px; display: grid; gap: 20px; max-width: 1140px; }
+  /* A grid item is `min-width: auto`, which means it refuses to shrink below
+     its own content — so the .scroll-x panels below could never take effect:
+     the item stayed as wide as the table and pushed the page instead. This one
+     declaration is what makes the overflow land on the panel that asked for it. */
+  main > * { min-width: 0; }
   section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
   section > h2 {
     font-size: 12px; text-transform: uppercase; letter-spacing: .07em;
@@ -69,7 +82,13 @@
   }
   section > h2 .hint { text-transform: none; letter-spacing: 0; font-size: 11px; }
   .body { padding: 14px 16px; }
-  table { width: 100%; border-collapse: collapse; }
+  /* A table does not shrink below its content, and the jobs table has seven
+     columns. Without this the TABLE pushes the PAGE wider than the viewport, so
+     on a laptop in a side-by-side window the header, the tabs and the error
+     banner all scroll away horizontally to read a pid. Each table scrolls
+     inside its own panel instead; the page itself never does. */
+  .scroll-x { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; min-width: 520px; }
   th, td { text-align: left; padding: 8px 16px; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
   tr:last-child td { border-bottom: none; }
@@ -124,7 +143,13 @@
     margin: 0 20px; padding: 10px 14px; border-radius: 8px;
     border: 1px solid var(--bad); color: var(--bad); font-size: 13px;
   }
-  .hidden { display: none; }
+  /* `!important` because this is a utility and it was losing. `label.field`
+     sets `display: grid` at specificity (0,1,1); `.hidden` is (0,1,0), so every
+     `<label class="field hidden">` stayed on screen — the Left/Right URI boxes
+     were visible while "a pipeline" was selected, and the pipeline picker stayed
+     visible while two URIs were being typed. Both toggles ran correctly and
+     neither did anything, which is why nothing threw and no DOM check saw it. */
+  .hidden { display: none !important; }
 </style>
 </head>
 <body>
@@ -148,7 +173,7 @@
   <div id="view-ingestion">
     <section>
       <h2>Pipelines <span class="hint muted">source → sink, read live from the destination</span></h2>
-      <div id="pipelines"><div class="empty">loading…</div></div>
+      <div id="pipelines" class="scroll-x"><div class="empty">loading…</div></div>
     </section>
   </div>
 
@@ -204,14 +229,14 @@
 
     <section>
       <h2>Results <span class="hint muted">clean · mismatch · incomparable are three different answers</span></h2>
-      <div id="recon-results"><div class="empty">No comparison has run yet.</div></div>
+      <div id="recon-results" class="scroll-x"><div class="empty">No comparison has run yet.</div></div>
     </section>
   </div>
 
   <!-- --------------------------------------------------------- shared -->
   <section>
     <h2>Jobs <span class="hint muted">every ingestion and reconciliation run, newest first</span></h2>
-    <div id="jobs"><div class="empty">loading…</div></div>
+    <div id="jobs" class="scroll-x"><div class="empty">loading…</div></div>
   </section>
 
   <section id="log-section" hidden>

@@ -424,3 +424,82 @@ dsn = "postgres://a@b/c"
     if (!ok) LB_CHECK(ok.error().message.find("pipeline.name") != std::string::npos);
   }
 }
+
+// --- recovery policy against the sink it would have to run on -----------------
+//
+// `resnapshot` rebuilds each table by COPYing it into a Postgres destination.
+// An object store has no table to rebuild in place, and there is no full-reload
+// path for one — `run_snapshot` targets [sink.postgres] too. The refusal used to
+// live in `recover_from_invalidation`, which is reached only once the slot is
+// already gone: an operator found out mid-outage that the policy they configured
+// could not run, with WAL piling up on their primary.
+
+LB_TEST(an_object_store_sink_defaults_to_fail_rather_than_being_refused) {
+  // A config that never mentioned the setting must not be rejected for the
+  // default it did not choose — that would break every existing object-store
+  // pipeline on upgrade.
+  const auto cfg = lb::Config::parse_toml(R"(
+[source.postgres]
+dsn         = "postgres://lb@localhost/app"
+publication = "p"
+slot        = "s"
+[sink.s3]
+bucket = "b"
+region = "us-east-1"
+access_key_id = "k"
+secret_access_key = "v"
+[tables]
+include = ["public.orders"]
+)",
+                                                "test.toml");
+  LB_REQUIRE(cfg.has_value());
+  LB_CHECK(cfg->recovery.on_slot_invalidation == "fail");
+  LB_CHECK(cfg->validate().has_value());
+}
+
+LB_TEST(an_explicit_resnapshot_on_an_object_store_is_refused_at_load) {
+  // The other half: saying it out loud is an operator relying on a recovery they
+  // do not have, and the time to find out is now rather than during the outage.
+  const auto cfg = lb::Config::parse_toml(R"(
+[source.postgres]
+dsn         = "postgres://lb@localhost/app"
+publication = "p"
+slot        = "s"
+[sink.s3]
+bucket = "b"
+region = "us-east-1"
+access_key_id = "k"
+secret_access_key = "v"
+[recovery]
+on_slot_invalidation = "resnapshot"
+[tables]
+include = ["public.orders"]
+)",
+                                                "test.toml");
+  LB_REQUIRE(cfg.has_value());
+  const auto ok = cfg->validate();
+  LB_REQUIRE(!ok.has_value());
+  // Named by sink and with the remedy, not a bare "unsupported".
+  LB_CHECK(ok.error().message.find("[sink.s3]") != std::string::npos);
+  LB_CHECK(ok.error().message.find("\"fail\"") != std::string::npos);
+  LB_CHECK(ok.error().message.find("max_slot_wal_keep_size") != std::string::npos);
+}
+
+LB_TEST(a_postgres_sink_keeps_resnapshot_as_its_default) {
+  // The behaviour every existing Postgres pipeline depends on, asserted so the
+  // change above cannot have quietly moved it.
+  const auto cfg = lb::Config::parse_toml(R"(
+[source.postgres]
+dsn         = "postgres://lb@localhost/app"
+publication = "p"
+slot        = "s"
+[sink.postgres]
+dsn = "postgres://lb@localhost/target"
+[tables]
+include = ["public.orders"]
+)",
+                                                "test.toml");
+  LB_REQUIRE(cfg.has_value());
+  LB_CHECK(cfg->recovery.on_slot_invalidation == "resnapshot");
+  LB_CHECK(cfg->validate().has_value());
+}

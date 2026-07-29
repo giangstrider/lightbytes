@@ -184,6 +184,29 @@ class IEndpoint {
   // rather than half-implementing SQL.
   virtual std::expected<std::vector<std::vector<std::optional<std::string>>>, Error> query_rows(
       const std::string& sql) = 0;
+
+  // Pins one snapshot for the whole scan, where the engine can (DESIGN §17.7).
+  //
+  // A keyset scan is many round trips. Against a moving table each page sees a
+  // different state, so a row that moves across a page boundary between two
+  // requests is read twice or not at all — and the report calls that a difference.
+  // It is the false positive this axis is most exposed to (§15 risk 7), and it is
+  // indistinguishable from real drift by inspection.
+  //
+  // Two rules for callers, and both have teeth:
+  //
+  //   1. The scope must be RELEASED before any recheck. A recheck inside the same
+  //      snapshot re-reads the same bytes and reports every difference as still
+  //      present, which turns the lag-versus-drift verdict into a constant "drift"
+  //      — the recheck would look like it ran and mean nothing.
+  //   2. It is not free. Postgres holds a transaction open for the length of the
+  //      scan, which holds back vacuum on the source; that is why there is a way
+  //      to turn it off, and why the default is on anyway.
+  //
+  // Default: a no-op, which is right for a file — its bytes are not moving — and
+  // honest for an engine with no such isolation to offer.
+  virtual std::expected<void, Error> begin_consistent_scan() { return {}; }
+  virtual void end_consistent_scan() {}
 };
 
 std::expected<std::unique_ptr<IEndpoint>, Error> make_endpoint(const EndpointSpec& spec);

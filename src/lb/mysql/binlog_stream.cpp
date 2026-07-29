@@ -168,6 +168,18 @@ std::expected<mysql_binlog::Event, Error> BinlogStream::consume(
   }
 }
 
+std::uint64_t binlog_ordinal(std::uint32_t file_sequence, std::uint64_t offset) {
+  // 24 bits of sequence (MySQL refuses to rotate past 999999) over 40 bits of offset
+  // (the largest max_binlog_size is 1 GiB, so 1 TiB of headroom). An offset alone
+  // repeats on every rotation: offset 100 in a new file would sort below offset 5000 in
+  // the old one, and the sink's replay guard would silently discard live rows.
+  return (static_cast<std::uint64_t>(file_sequence) << 40) | (offset & ((1ULL << 40) - 1));
+}
+
+std::uint64_t BinlogStream::ordinal() const {
+  return binlog_ordinal(file_sequence_, position_);
+}
+
 std::uint32_t binlog_file_sequence(std::string_view file) {
   // Read the trailing run of digits. Taking everything after the last '.' would break
   // on a basename that itself contains one, which is legal.

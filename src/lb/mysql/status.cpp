@@ -109,7 +109,13 @@ std::expected<PipelineStatus, Error> read_status(const Config& cfg) {
   auto facts = read_server_facts(*conn);
   if (!facts) return std::unexpected(facts.error());
 
-  st.current_wal_end = Lsn{facts->current_position};
+  // PACKED, not the bare within-file offset. This field is the end of the source's
+  // log, and the Postgres path fills it with something directly comparable to
+  // `sink_watermark`; storing an offset here put the two in different spaces, so any
+  // consumer that compared them would have concluded a rotating pipeline was ahead of
+  // its own source. Nothing compared them yet — which is exactly how the previous three
+  // instances of this stayed silent until something did.
+  st.current_wal_end = Lsn{binlog_ordinal(facts->current_file, facts->current_position)};
   st.source_end_text = facts->current_file + ":" + std::to_string(facts->current_position);
   st.capture_floor_text = facts->gtid_purged.empty() ? "nothing purged" : facts->gtid_purged;
   st.published_tables = cfg.tables.include.size();

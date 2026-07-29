@@ -190,8 +190,21 @@ setTimeout(() => {
   for (const e of capabilities.recon_endpoints) {
     check(endpointText.includes(e), `endpoint '${e}' is not shown as available`);
   }
-  check(capabilities.duckdb || !endpointText.includes("parquet"),
-        "parquet is offered although libduckdb is not loadable here");
+  // Parquet has a BUILT-IN reader, so it is offered unconditionally — that is the
+  // point of it existing, since the static binary can dlopen nothing. The
+  // formats with no built-in reader are the ones that must not be offered when
+  // libduckdb did not load: presenting an operator a comparison this binary can
+  // never run is the lie /api/capabilities exists to prevent.
+  //
+  // This assertion used to name parquet, and it is what CI caught when the
+  // capability changed — a developer machine with libduckdb installed satisfies
+  // `duckdb || !offered` either way, so it can only fail where DuckDB is absent.
+  for (const gated of ["iceberg", "xlsx", "json"]) {
+    check(capabilities.duckdb || !endpointText.includes(gated),
+          `${gated} is offered although libduckdb is not loadable here`);
+  }
+  check(endpointText.includes("parquet"),
+        "parquet is not offered, although its reader is built in");
 
   // The pipeline row must say what it connects, or the operator has to open the
   // TOML to find out.

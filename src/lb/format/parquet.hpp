@@ -74,6 +74,11 @@ struct ColumnSpec {
   // of 0, and fail with `bitWidth invalid: 0` — after having read the file's own schema quite
   // happily. The two must not be allowed to disagree.
   bool required = false;
+  // TIMESTAMP only, and READ-ONLY: `TimestampType.isAdjustedToUTC`. The writer always emits
+  // false (see the note at the timestamp case in `finish`), so this exists for the reader's
+  // benefit — `timestamp_micros` alone cannot tell an instant from a wall clock, and a consumer
+  // that compares schemas has to know which one the file holds.
+  bool utc_adjusted = false;
 };
 
 class ParquetWriter {
@@ -183,6 +188,14 @@ class ParquetReader {
   // Every row, in schema column order. `nullopt` is NULL — distinct from the empty string, which
   // is the distinction the whole three-cell-state discipline rests on.
   std::expected<std::vector<std::vector<std::optional<std::string>>>, Error> read_all();
+
+  // The same rows, one row group at a time. `read_all` is the convenient form and the one the
+  // Iceberg sink wants, because it is resolving a handful of rows; a reconciliation scan over a
+  // whole file wants the decoded values bounded by a row group rather than by the file, so it
+  // pulls groups and hands each one straight to the spilling sort.
+  std::size_t row_group_count() const { return row_groups_.size(); }
+  std::expected<std::vector<std::vector<std::optional<std::string>>>, Error> read_row_group(
+      std::size_t index);
 
  private:
   struct Chunk {

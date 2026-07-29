@@ -19,6 +19,11 @@ DST_PORT=${DST_PORT:-54362}
 WORKDIR=$(mktemp -d)
 
 cleanup() {
+  # Phases 36-38 hold a live pipeline. Killing it here rather than swapping the
+  # trap means a failure inside those phases still cleans up: an orphaned `run`
+  # keeps the slot active, and the next rig start then fails on "is active for
+  # PID" in a way that reads as a code regression.
+  pkill -9 -f "lightbytes run --config ${WORKDIR}" 2>/dev/null || true
   docker rm -f -v "${SRC}" "${DST}" >/dev/null 2>&1 || true
   rm -rf "${WORKDIR}"
 }
@@ -43,9 +48,21 @@ docker run -d --name "${SRC}" -e POSTGRES_PASSWORD=lb -e POSTGRES_USER=lb -e POS
 docker run -d --name "${DST}" -e POSTGRES_PASSWORD=lb -e POSTGRES_USER=lb -e POSTGRES_DB=target \
   -p "${DST_PORT}:5432" "postgres:${PG_VERSION}" >/dev/null
 
-for i in $(seq 1 60); do src_psql -c "SELECT 1" >/dev/null 2>&1 && break
+# Readiness is checked over TCP (`-h 127.0.0.1`), not over the unix socket.
+#
+# The entrypoint runs a temporary bootstrap server during initdb and that server
+# listens on the SOCKET ONLY, so a socket query can succeed several seconds before
+# anything is reachable on a port. The pipeline connects over TCP from the host,
+# and the window between the two is real: CI failed here with
+# `[sink_connectivity] server closed the connection unexpectedly` five seconds
+# after the containers started, which reads as a broken sink rather than as a
+# server that had not finished starting. This is the `pg_isready lies during
+# initdb` hazard in CLAUDE.md, one layer down.
+for i in $(seq 1 60); do
+  docker exec "${SRC}" psql -h 127.0.0.1 -U lb -d app -tAc "SELECT 1" >/dev/null 2>&1 && break
   [ "$i" = 60 ] && fail "source postgres never became ready"; sleep 1; done
-for i in $(seq 1 60); do dst_psql -c "SELECT 1" >/dev/null 2>&1 && break
+for i in $(seq 1 60); do
+  docker exec "${DST}" psql -h 127.0.0.1 -U lb -d target -tAc "SELECT 1" >/dev/null 2>&1 && break
   [ "$i" = 60 ] && fail "target postgres never became ready"; sleep 1; done
 
 say "provisioning and replicating"
@@ -439,6 +456,138 @@ expect_code 0 "the built-in and DuckDB CSV readers agree"
 expect_out "the two sides hold the same rows" "the built-in and DuckDB CSV readers agree"
 fi
 
+# --- 23b. the BUILT-IN Parquet reader ------------------------------------------
+#
+# The one that matters for the shipped artifact: a fully static musl binary
+# cannot dlopen anything, so DuckDB — and with it every format behind it — is
+# absent there. Until this existed, csv/tsv was the only file format the binary
+# that ships could reconcile, while the S3 sink's own output is Parquet.
+#
+# The fixture is written by pyarrow, not by the code under test and not by the
+# duckdb CLI: duckdb writes SNAPPY, which the built-in reader refuses by name
+# (only uncompressed and zstd are decoded), so a duckdb fixture would silently
+# take the DuckDB fallback and this phase would test nothing. pyarrow is also
+# the authority the Parquet WRITER is already held to, so this is the same check
+# run in the other direction.
+PYV=/tmp/lbverify/bin/python3
+if [ ! -x "${PYV}" ] || ! "${PYV}" -c "import pyarrow" >/dev/null 2>&1; then
+  printf '\nSKIPPED phases 23b-23d: %s has no pyarrow, so no Parquet fixture the\n' "${PYV}"
+  printf 'built-in reader accepts can be written. See the venv step in CLAUDE.md.\n'
+else
+# A second export with an explicit NULL token. Python's csv module cannot tell an
+# unquoted empty field from a quoted one, so reading the ordinary export would
+# turn all 400 NULLs into empty strings and this phase would report 400 phantom
+# differences — the exact distinction §17.4 exists to preserve, lost in the
+# fixture rather than in the code.
+docker exec -i "${SRC}" psql -U lb -d app -v ON_ERROR_STOP=1 \
+  -c "\copy (SELECT * FROM orders ORDER BY id) TO '/tmp/orders_nulls.csv' CSV HEADER NULL '__LB_NULL__'" \
+  >/dev/null
+docker cp "${SRC}:/tmp/orders_nulls.csv" "${WORKDIR}/orders_nulls.csv" >/dev/null
+
+"${PYV}" - "${WORKDIR}" <<'PY'
+import csv, decimal, sys, datetime
+import pyarrow as pa, pyarrow.parquet as pq
+w = sys.argv[1]
+ids, skus, amounts, notes, placed = [], [], [], [], []
+with open(f"{w}/orders_nulls.csv", newline="") as fh:
+    for row in csv.DictReader(fh):
+        ids.append(int(row["id"]))
+        skus.append(row["sku"])
+        amounts.append(decimal.Decimal(row["amount"]))
+        # NULL and '' are different values and must stay that way through the
+        # fixture; the sentinel is what carries the distinction across the CSV.
+        notes.append(None if row["note"] == "__LB_NULL__" else row["note"])
+        # Postgres writes an offset as '+00'; fromisoformat wants '+00:00' before
+        # 3.11, and being explicit costs nothing.
+        ts = row["placed"]
+        if len(ts) > 3 and ts[-3] in "+-":
+            ts += ":00"
+        placed.append(datetime.datetime.fromisoformat(ts))
+tbl = pa.table({
+    "id": pa.array(ids, pa.int64()),
+    "sku": pa.array(skus, pa.string()),
+    "amount": pa.array(amounts, pa.decimal128(12, 2)),
+    "note": pa.array(notes, pa.string()),
+    # tz-aware, so it is an INSTANT — isAdjustedToUTC true — which is what the
+    # Postgres column is. A naive one here would be a different type, and the
+    # reader now reports the difference rather than absorbing it.
+    "placed": pa.array(placed, pa.timestamp("us", tz="UTC")),
+})
+# zstd and no dictionary: the built-in reader's declared scope. Several row
+# groups on purpose, so the endpoint's per-row-group walk is exercised — a
+# cursor that stopped after the first group would report every later row as
+# missing, and a single-group fixture could never catch it.
+pq.write_table(tbl, f"{w}/native.parquet", compression="zstd",
+               use_dictionary=False, row_group_size=137)
+print(f"wrote {len(ids)} rows in "
+      f"{pq.ParquetFile(f'{w}/native.parquet').metadata.num_row_groups} row groups")
+PY
+
+say "23b. a Parquet file read WITHOUT DuckDB, against the table it came from"
+NPQ="parquet://${WORKDIR}/native.parquet"
+run "${LIGHTBYTES_BIN}" recon rows --left "${PGT}" --right "${NPQ}"
+expect_code 0 "table against a Parquet file read by the built-in reader"
+expect_out "the two sides hold the same rows" "table against its own Parquet, natively"
+expect_out "rows right            2000" "every row group was walked, not just the first"
+# The assertion this phase exists for. Without it the fallback could have taken
+# over and the phase would be a second DuckDB test wearing a different name.
+expect_out "Parquet (" "the BUILT-IN reader was used"
+echo "${OUT}" | grep -q "DuckDB" && fail "23b fell back to DuckDB; it proves nothing"
+
+if command -v duckdb >/dev/null 2>&1; then
+say "23c. the two Parquet readers must agree on the same file"
+# Same argument as phase 23 for CSV, and the stronger case: the built-in reader
+# is ours and DuckDB's is not, so agreement is evidence rather than consistency.
+run "${LIGHTBYTES_BIN}" recon rows --keyless \
+  --left "${NPQ}#native.parquet" \
+  --right "duckdb://${WORKDIR}/native.parquet#native.parquet"
+expect_code 0 "the built-in and DuckDB Parquet readers agree"
+expect_out "the two sides hold the same rows" "the built-in and DuckDB Parquet readers agree"
+expect_out "Parquet (" "the left side used the built-in reader"
+expect_out "DuckDB" "the right side used DuckDB"
+fi
+
+say "23d. one changed value is caught by the built-in reader too"
+# Non-vacuous: phases 23b and 23c constrain each other only if this one shows
+# the built-in reader can actually report a difference.
+"${PYV}" - "${WORKDIR}" <<'PY'
+import sys
+import pyarrow as pa, pyarrow.parquet as pq
+w = sys.argv[1]
+t = pq.read_table(f"{w}/native.parquet")
+cols = t.to_pydict()
+cols["amount"][6] = cols["amount"][6] + 1     # one decimal, one row
+cols["sku"][11] = None                        # and a value replaced by NULL
+pq.write_table(pa.table(cols, schema=t.schema), f"{w}/native2.parquet",
+               compression="zstd", use_dictionary=False, row_group_size=137)
+PY
+run "${LIGHTBYTES_BIN}" recon rows --left "${PGT}" \
+  --right "parquet://${WORKDIR}/native2.parquet" --explain
+expect_code 21 "a changed value in a natively-read Parquet"
+expect_out "matched, differing    2" "exactly the two damaged rows differ"
+expect_out "Parquet (" "the built-in reader found it, not DuckDB"
+expect_out "amount" "--explain names the changed column"
+expect_out "sku" "--explain names the nulled column"
+
+if command -v duckdb >/dev/null 2>&1; then
+say "23e. a shape the built-in reader will not guess at is refused by name"
+# SNAPPY is parquet-mr's and DuckDB's default, so this is the common file rather
+# than an exotic one. What must never happen is reading it as raw bytes and
+# reporting plausible differences; on a build with DuckDB it falls back and says
+# so, and on the static binary the refusal is the answer.
+"${PYV}" - "${WORKDIR}" <<'PY'
+import sys, pyarrow.parquet as pq
+w = sys.argv[1]
+pq.write_table(pq.read_table(f"{w}/native.parquet"), f"{w}/snappy.parquet",
+               compression="snappy", use_dictionary=False)
+PY
+run "${LIGHTBYTES_BIN}" recon rows --left "${PGT}" --right "parquet://${WORKDIR}/snappy.parquet"
+expect_code 0 "a SNAPPY file still compares, through the fallback"
+expect_out "compressed with SNAPPY" "the fallback names why the built-in reader declined"
+expect_out "DuckDB" "a SNAPPY file is read by DuckDB"
+fi
+fi
+
 # --- 24. the complete diff, not a sample ---------------------------------------
 
 say "24. --out writes EVERY difference, and --max-diffs does not truncate it"
@@ -626,5 +775,123 @@ run "${LIGHTBYTES_BIN}" recon rows --left "${PARTS_L}" --right "${PARTS_R}" --pa
 expect_code 21 "composite key, one row changed"
 expect_out "matched, differing    1" "exactly one composite-keyed row differs"
 expect_out "Zeta | 599" "the composite key is reported in full"
+
+# --- 35. comparing against a live pipeline (DESIGN §17.7) ----------------------
+#
+# A destination that is legitimately behind reports differences that are not
+# drift, and a tool that cannot tell those apart gets muted within a week. What
+# makes these phases worth anything is that both halves are checked: lag must be
+# reported AS lag, and real damage must NOT be excused as lag. Either one alone
+# passes with the feature broken in the other direction.
+
+say "35. --at-rest refuses while the destination is behind, and compares nothing"
+# The pipeline is not running here, so rows written now cannot reach the
+# destination however long anyone waits — which is exactly "behind".
+src_psql -c "INSERT INTO orders SELECT g, 'late-'||g, g*1.10, 'note', now()
+             FROM generate_series(9001,9200) g" >/dev/null
+recon rows --table public.orders --json-mode text --at-rest --lag-timeout 3
+# 22, not 21: nothing was compared, so this is "could not tell you" rather than
+# "found differences". A monitoring script that cannot separate them treats a
+# lagging pipeline as drift exactly once.
+expect_code 22 "--at-rest while the destination is behind"
+expect_out "has not caught up" "the refusal names the condition"
+expect_out "Nothing was compared" "the refusal says it compared nothing"
+# The failure has to point somewhere. A stopped pipeline never arrives, and
+# saying so is the difference between a usable message and a stuck operator.
+expect_out "pipeline that is actually running" "the refusal explains what to do"
+# And it really did no work: no comparison summary at all.
+expect_not_out "matched, identical" "--at-rest ran a comparison it said it had not"
+
+# Phases 36-38 need a pipeline that is genuinely LIVE, not one that ran to
+# completion and exited. That is not a rig convenience — it is the feature's
+# precondition, and phase 35 above is what proves the precondition is enforced.
+# `--at-rest` waits for the watermark to reach the end of the source's log, and a
+# stopped pipeline never gets there: any WAL at all, from a rig statement or from
+# autovacuum, moves the end while nothing is consuming it. A running pipeline
+# tracks it, because a caught-up stream persists the idle end-of-WAL.
+"${LIGHTBYTES_BIN}" run --config "${WORKDIR}/pipe.toml" >"${WORKDIR}/livepipe.log" 2>&1 &
+LIVE_PIPE=$!
+
+say "36. --on-lag recheck labels a lagging difference as lag, not drift"
+# The 200 rows written in phase 35 are still in flight, so the first pass sees
+# them missing on the right and the wait is what resolves them.
+recon rows --table public.orders --json-mode text --on-lag recheck --lag-timeout 120 --page 500
+expect_out "waiting for the destination to reach the source position" "the wait is announced"
+expect_out "caught up after" "the watermark reached the scan-start position"
+# The phrase an operator acts on, and it must appear only on this evidence.
+expect_out "transient (replication lag)" "the resolved differences are labelled lag"
+
+say "37. --at-rest passes against a live, caught-up pipeline"
+recon rows --table public.orders --json-mode text --at-rest --lag-timeout 120 --page 500
+expect_code 0 "--at-rest on a live caught-up pipeline"
+expect_out "the two sides hold the same rows" "--at-rest compared and found nothing"
+
+say "38. --on-lag recheck must NOT excuse real damage as lag"
+# The other half, and the one that matters more: a difference that is genuinely
+# there must survive the watermark wait. Without this phase the feature could
+# label everything transient and still pass phase 36.
+#
+# The damage is made at the DESTINATION and never touched at the source, so the
+# live pipeline has nothing to send that would repair it.
+dst_psql -c "UPDATE orders SET note = 'CORRUPT' WHERE id = 42" >/dev/null
+recon rows --table public.orders --json-mode text --on-lag recheck --lag-timeout 120 \
+  --explain --page 500
+expect_code 21 "real damage is still a mismatch"
+expect_out "caught up after" "the destination was caught up, so lag is excluded"
+expect_out "still differing after the destination caught up — drift" "damage is named as drift"
+expect_not_out "transient (replication lag)" "damage was not excused as lag"
+
+kill -9 "${LIVE_PIPE}" 2>/dev/null || true
+wait "${LIVE_PIPE}" 2>/dev/null || true
+src_psql -c "UPDATE orders SET note = note WHERE id = 42" >/dev/null
+"${LIGHTBYTES_BIN}" run --config "${WORKDIR}/pipe.toml" --until-caught-up >/dev/null
+
+say "39. a timed --recheck must not claim what only a watermark wait can prove"
+# `--recheck` sleeps for a guessed number of seconds. That a difference went away
+# meanwhile says nothing about WHY, so the report must make the weaker claim —
+# this is the assertion that stops the two policies quietly collapsing into one.
+dst_psql -c "UPDATE orders SET note = 'CORRUPT2' WHERE id = 43" >/dev/null
+recon rows --table public.orders --json-mode text --recheck --page 500
+expect_code 21 "a timed recheck on real damage"
+expect_out "NOT a watermark wait" "a timed recheck says what it cannot prove"
+expect_not_out "transient (replication lag)" "a timed recheck must not claim lag"
+src_psql -c "UPDATE orders SET note = note WHERE id = 43" >/dev/null
+"${LIGHTBYTES_BIN}" run --config "${WORKDIR}/pipe.toml" --until-caught-up >/dev/null
+
+say "40. both flags refuse two bare URIs by name"
+# They read the DESTINATION's watermark, and two endpoints named on the command
+# line have no pipeline to ask. A flag that appears to be in force and is not is
+# worse than one that is rejected.
+run "${LIGHTBYTES_BIN}" recon rows --left "${PARTS_L}" --right "${PARTS_R}" --at-rest
+expect_code 10 "--at-rest with two bare URIs"
+expect_out "needs a configured pipeline" "the refusal explains why"
+run "${LIGHTBYTES_BIN}" recon rows --left "${PARTS_L}" --right "${PARTS_R}" --on-lag recheck
+expect_code 10 "--on-lag recheck with two bare URIs"
+run "${LIGHTBYTES_BIN}" recon rows --left "${PARTS_L}" --right "${PARTS_R}" --on-lag nonsense
+expect_code 10 "a misspelt --on-lag policy"
+expect_out "unknown --on-lag policy" "a misspelt policy is refused, not ignored"
+
+say "41. the REPEATABLE READ scan does not change the answer on a still table"
+# The snapshot exists to stop a MOVING table producing phantom differences. On a
+# still one both settings must agree exactly — otherwise the snapshot is itself
+# changing what is reported, which would be a new false positive rather than a
+# cure for one.
+recon rows --table public.orders --json-mode text --page 250
+expect_code 0 "consistent scan on by default"
+with_snapshot="${OUT}"
+recon rows --table public.orders --json-mode text --page 250 --no-consistent-scan
+expect_code 0 "--no-consistent-scan"
+[ "${with_snapshot}" = "${OUT}" ] \
+  || { printf '%s\n---\n%s\n' "${with_snapshot}" "${OUT}"; \
+       fail "the consistent scan changed the answer on a table nothing was writing"; }
+# And it really was a transaction: a REPEATABLE READ READ ONLY scan must not have
+# left one open on the endpoint's connection, or the next comparison would read a
+# stale snapshot. Proven by damaging the source and requiring the very next run to
+# see it.
+src_psql -c "INSERT INTO orders VALUES (9999, 'snap', 1.00, 'x', now())" >/dev/null
+recon rows --table public.orders --json-mode text --page 250
+expect_code 21 "a change made after the previous scan is visible to the next one"
+expect_out "only in left          1" "the new row is seen, so no snapshot leaked"
+src_psql -c "DELETE FROM orders WHERE id = 9999" >/dev/null
 
 say "recon data rig passed (postgres:${PG_VERSION})"

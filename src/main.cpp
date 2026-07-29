@@ -58,6 +58,14 @@ void print_usage() {
       "                --resume-from K / --key-range LO:HI shard a large comparison\n"
       "                --json-mode text, --float-digits N, --char-padding keep|trim,\n"
       "                --adopt-schema left|right|none override the rendering\n"
+      "                --at-rest refuses to compare until the destination has applied\n"
+      "                everything the source held when we looked (exit 22 if it has not)\n"
+      "                --on-lag recheck compares anyway, then WAITS for the watermark\n"
+      "                to reach that position and re-reads: what resolves is lag,\n"
+      "                what survives is drift. --lag-timeout N bounds both (60s)\n"
+      "                --no-consistent-scan drops the per-side REPEATABLE READ\n"
+      "                snapshot; faster on a huge table, but a row moving between\n"
+      "                two pages then reads as a difference that is not there\n"
       "  recon metrics count, distinct, nulls, sum/min/max, plus declared queries\n"
       "  recon all     schema, then rows\n"
       "  cutover       final consistency steps (sequence setval, checks)\n"
@@ -106,6 +114,10 @@ struct Args {
   std::size_t page = 10000;
   std::string where;
   int recheck_after = -1;
+  bool at_rest = false;
+  std::string on_lag;  // "" | "recheck" | "ignore"; validated where recon runs
+  bool no_consistent_scan = false;
+  int lag_timeout = 60;
   bool json_as_text = false;
   int float_places = 0;
   bool keep_char_padding = false;
@@ -211,6 +223,16 @@ Args parse_args(int argc, char** argv) {
     }
     if (std::strcmp(argv[i], "--where") == 0 && i + 1 < argc) args.where = argv[i + 1];
     if (std::strcmp(argv[i], "--recheck") == 0) args.recheck_after = 0;
+    if (std::strcmp(argv[i], "--at-rest") == 0) args.at_rest = true;
+    if (std::strcmp(argv[i], "--no-consistent-scan") == 0) args.no_consistent_scan = true;
+    // `--on-lag <policy>` rather than a bare flag: DESIGN §17.7 names it that way, and
+    // "fail" is the obvious next policy — a boolean would have to be replaced rather
+    // than extended. The value is validated where recon runs, because `parse_args`
+    // returns an Args and has nowhere to report a bad one.
+    if (std::strcmp(argv[i], "--on-lag") == 0 && i + 1 < argc) args.on_lag = argv[i + 1];
+    if (std::strcmp(argv[i], "--lag-timeout") == 0 && i + 1 < argc) {
+      args.lag_timeout = static_cast<int>(std::strtol(argv[i + 1], nullptr, 10));
+    }
     if (std::strcmp(argv[i], "--recheck-after") == 0 && i + 1 < argc) {
       args.recheck_after = static_cast<int>(std::strtol(argv[i + 1], nullptr, 10));
     }
@@ -271,6 +293,10 @@ lb::recon::Options recon_options(const Args& args) {
   o.page = args.page > 0 ? args.page : 10000;
   o.where = args.where;
   o.recheck_after = args.recheck_after;
+  o.at_rest = args.at_rest;
+  o.on_lag_recheck = args.on_lag == "recheck";
+  o.lag_timeout = args.lag_timeout;
+  o.consistent_scan = !args.no_consistent_scan;
   return o;
 }
 
@@ -530,6 +556,14 @@ int cmd_inspect(const Args& args) {
 }
 
 int cmd_recon(const Args& args) {
+  // A misspelt policy must not read as "no policy". `--on-lag rechek` silently
+  // disabling the wait would leave lag reported as drift, which is the false
+  // positive this whole feature exists to remove.
+  if (!args.on_lag.empty() && args.on_lag != "recheck" && args.on_lag != "ignore") {
+    std::fprintf(stderr, "unknown --on-lag policy '%s' (recheck, ignore)\n",
+                 args.on_lag.c_str());
+    return lb::exit_code(lb::ErrorClass::config);
+  }
   if (args.subcommand.empty() || args.subcommand == "schema") {
     auto cfg = load_config_for_recon(args, !args.left_uri.empty() && !args.right_uri.empty());
     if (!cfg) return cfg.error();

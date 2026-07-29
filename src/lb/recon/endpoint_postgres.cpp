@@ -156,6 +156,32 @@ class PostgresEndpoint final : public IEndpoint {
     return pager()(sql);
   }
 
+  // REPEATABLE READ, not SERIALIZABLE: recon only reads, so the extra predicate
+  // locking would buy nothing and could make a read-only scan abort with a
+  // serialization failure — a scan that fails because it was too careful.
+  //
+  // READ ONLY as well, so a mistake in a generated statement cannot write. The
+  // canonical expressions are ours, but this is the one place the engine can be
+  // told that reconciliation never modifies anything, and saying it costs nothing.
+  std::expected<void, Error> begin_consistent_scan() override {
+    if (in_snapshot_) return {};
+    if (auto r = conn_.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"); !r) {
+      return std::unexpected(r.error());
+    }
+    in_snapshot_ = true;
+    return {};
+  }
+
+  void end_consistent_scan() override {
+    if (!in_snapshot_) return;
+    in_snapshot_ = false;
+    // ROLLBACK rather than COMMIT: nothing was written, and a rollback cannot fail
+    // for a reason worth reporting. Ignored deliberately — the scan's answer is
+    // already computed, and turning "the snapshot could not be released" into the
+    // comparison's verdict would be reporting the wrong thing.
+    (void)conn_.query("ROLLBACK");
+  }
+
  private:
   PageFn pager() {
     return [this](const std::string& sql)
@@ -179,6 +205,7 @@ class PostgresEndpoint final : public IEndpoint {
 
   pg::Conn conn_;
   std::string default_ns_;
+  bool in_snapshot_ = false;
 };
 
 }  // namespace

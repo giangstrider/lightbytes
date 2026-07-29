@@ -114,7 +114,7 @@ echo "   destination watermark ${watermark_before}"
 # why both were broken on PG16.
 rc=0; st=$("${BIN}" status --config "${WORKDIR}/pipe.toml" 2>&1) || rc=$?
 [ "${rc}" = "0" ] || fail "status failed on a healthy pipeline (exit ${rc}): ${st}"
-echo "${st}" | grep -q "wal_status=reserved" || fail "status did not report the slot: ${st}"
+grep -q "wal_status=reserved" <<<"${st}" || fail "status did not report the slot: ${st}"
 rc=0; doc=$("${BIN}" doctor --config "${WORKDIR}/pipe.toml" 2>&1) || rc=$?
 [ "${rc}" = "0" ] || fail "doctor failed on a healthy pipeline (exit ${rc}): ${doc}"
 echo "   status and doctor both work here"
@@ -145,7 +145,7 @@ echo "   Postgres invalidated the slot: wal_status=lost after ${i} round(s)"
 say "3) doctor calls the invalidation critical and exits 13"
 rc=0; doc=$("${BIN}" doctor --config "${WORKDIR}/pipe.toml" 2>&1) || rc=$?
 [ "${rc}" = "13" ] || fail "doctor should exit 13 on an invalidated slot, got ${rc}: ${doc}"
-echo "${doc}" | grep -q "invalidated" || fail "doctor did not mention the invalidation: ${doc}"
+grep -q "invalidated" <<<"${doc}" || fail "doctor did not mention the invalidation: ${doc}"
 rc=0; "${BIN}" status --config "${WORKDIR}/pipe.toml" >/dev/null 2>&1 || rc=$?
 [ "${rc}" = "0" ] || fail "status failed against an invalidated slot (exit ${rc})"
 echo "   doctor: exit 13 and names it; status still reports"
@@ -154,7 +154,7 @@ say "4) on_slot_invalidation = \"fail\" refuses, with the remediation"
 rc=0
 out=$("${BIN}" run --config "${WORKDIR}/fail.toml" --until-caught-up 2>&1) || rc=$?
 [ "${rc}" = "13" ] || fail "expected exit 13 (slot), got ${rc}: ${out}"
-echo "${out}" | grep -q "resync --table" || fail "the refusal does not say what to run: ${out}"
+grep -q "resync --table" <<<"${out}" || fail "the refusal does not say what to run: ${out}"
 echo "   exit 13 and a remediation"
 # And it must not have touched anything on the way out.
 still=$(dst_psql -tAc "SELECT last_applied_commit_lsn FROM lightbytes.apply_progress WHERE pipeline_id='lightbytes_inv'")
@@ -165,8 +165,8 @@ say "5) on_slot_invalidation = \"resnapshot\" rebuilds and carries on"
 out=$("${BIN}" run --config "${WORKDIR}/pipe.toml" --until-caught-up --verbose 2>&1) || {
   echo "${out}"; fail "recovering run exited non-zero"
 }
-echo "${out}" | grep -E "slot invalidated|recovered:" | sed 's/^/   | /'
-echo "${out}" | grep -q "recovered: 2 table" || fail "expected both tables rebuilt: ${out}"
+grep -E "slot invalidated|recovered:" <<<"${out}" | sed 's/^/   | /'
+grep -q "recovered: 2 table" <<<"${out}" || fail "expected both tables rebuilt: ${out}"
 compare recovery accounts
 compare recovery ledger
 
@@ -203,7 +203,7 @@ compare "post-recovery workload" ledger
 
 say "9) a further run is a plain no-op, not another rebuild"
 out=$("${BIN}" run --config "${WORKDIR}/pipe.toml" --until-caught-up --verbose 2>&1)
-echo "${out}" | grep -q "slot invalidated" && fail "the pipeline recovered a second time from a healthy slot"
+grep -q "slot invalidated" <<<"${out}" && fail "the pipeline recovered a second time from a healthy slot"
 kept_after=$(dst_psql -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
                             WHERE n.nspname='lightbytes' AND c.relname LIKE 'rs_old_%' AND c.relkind='r'")
 [ "${kept_after}" = "2" ] || fail "a healthy run rebuilt anyway (kept copies went ${kept} -> ${kept_after})"
@@ -213,7 +213,7 @@ echo "   no rebuild, no new copies"
 say "10) doctor is clean again"
 rc=0; doc=$("${BIN}" doctor --config "${WORKDIR}/pipe.toml" 2>&1) || rc=$?
 [ "${rc}" = "0" ] || fail "doctor still critical after recovery (exit ${rc}): ${doc}"
-echo "${doc}" | grep -q "invalidated" && fail "doctor still reports an invalidation: ${doc}"
+grep -q "invalidated" <<<"${doc}" && fail "doctor still reports an invalidation: ${doc}"
 echo "   doctor: exit 0, no invalidation"
 
 say "invalidation recovery rig passed for postgres:${PG_VERSION}"

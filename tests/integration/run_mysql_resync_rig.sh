@@ -217,9 +217,9 @@ echo "${out}" | sed 's/^/   | /'
 wait "${writer}" 2>/dev/null || true
 
 # It must actually have swapped, and under the lock rather than by luck.
-echo "${out}" | grep -q "FLUSH TABLES WITH READ LOCK" \
+grep -q "FLUSH TABLES WITH READ LOCK" <<<"${out}" \
   || fail "resync did not report taking the consistency lock"
-echo "${out}" | grep -q "swapped_at" || fail "resync did not report a swap"
+grep -q "swapped_at" <<<"${out}" || fail "resync did not report a swap"
 
 say "4) the resynced table matches the source, and the other one was untouched"
 # NOT a second `run --until-caught-up`: the live pipeline is still streaming, and two dump
@@ -345,9 +345,9 @@ grep -q -- "--no-lock" "${WORKDIR}/nolock-fail.log" \
   || { cat "${WORKDIR}/nolock-fail.log"; fail "the failure did not point at --no-lock"; }
 out3=$("${BIN}" resync --config "${WORKDIR}/pipe.toml" --table app.orders --no-lock \
          --drop-replaced --verbose 2>&1) || { echo "${out3}"; fail "--no-lock resync failed"; }
-echo "${out3}" | grep -q "delivered twice" \
+grep -q "delivered twice" <<<"${out3}" \
   || fail "--no-lock did not state that its window is doubly delivered"
-echo "${out3}" | grep -q "kept as" && fail "--drop-replaced still kept the old table"
+grep -q "kept as" <<<"${out3}" && fail "--drop-replaced still kept the old table"
 "${BIN}" run --config "${WORKDIR}/pipe.toml" --until-caught-up >/dev/null 2>&1 || true
 compare "--no-lock resync" orders
 gone2=$(dst_psql -tAc "SELECT count(*) FROM app.orders WHERE note = 'CORRUPT2'")

@@ -53,6 +53,7 @@ class Api {
                                const std::vector<std::string>& seg);
   HttpServerResponse jobs(const HttpServerRequest& req, const std::vector<std::string>& seg);
   HttpServerResponse settings(const HttpServerRequest& req);
+  HttpServerResponse capabilities(const HttpServerRequest& req);
   HttpServerResponse start_job(const HttpServerRequest& req, std::int64_t pipeline_id);
 
   // Resolves the config path a job should be given, materialising inline TOML

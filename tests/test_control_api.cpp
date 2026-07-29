@@ -7,6 +7,7 @@
 #include <string>
 #include <thread>
 
+#include "lb/config.hpp"
 #include "lb/format/json.hpp"
 #include "lb_test.hpp"
 
@@ -144,6 +145,86 @@ LB_TEST(api_job_spec_recon_asks_for_json_and_defaults_to_schema) {
     if (a == "--json") json_flag = true;
   }
   LB_CHECK(json_flag);
+}
+
+// Recon's whole point is that either side may be a database, a file or an object
+// store, so the dashboard has to be able to name both — and a URI is the only
+// complete description of a peer.
+LB_TEST(api_job_spec_recon_passes_ad_hoc_endpoints_through) {
+  auto parsed = format::parse(
+      R"({"mode":"rows","left":"postgres://u@h:5432/app","right":"parquet:///data/o.parquet"})");
+  LB_REQUIRE(parsed.has_value());
+  auto spec = build_job_spec("recon", &*parsed, "/etc/x.toml");
+  LB_REQUIRE(spec.has_value());
+  std::string joined;
+  for (const auto& a : spec->argv) joined += a + " ";
+  LB_CHECK(spec->recon_mode == "rows");
+  LB_CHECK(joined.find("--left postgres://u@h:5432/app") != std::string::npos);
+  LB_CHECK(joined.find("--right parquet:///data/o.parquet") != std::string::npos);
+}
+
+LB_TEST(api_job_spec_recon_refuses_an_endpoint_that_is_not_a_uri) {
+  auto parsed = format::parse(R"({"left":"just-a-name"})");
+  LB_REQUIRE(parsed.has_value());
+  auto spec = build_job_spec("recon", &*parsed, "/etc/x.toml");
+  LB_REQUIRE(!spec.has_value());
+  LB_CHECK(spec.error().message.find("must be a URI") != std::string::npos);
+}
+
+LB_TEST(api_job_spec_recon_forwards_the_documented_switches_and_nothing_else) {
+  auto parsed = format::parse(
+      R"({"mode":"rows","explain":true,"keyless":true,"emit_repair_sql":true,)"
+      R"("show_all_columns":true,"max_diffs":50,"where":"id > 10","nonsense":true})");
+  LB_REQUIRE(parsed.has_value());
+  auto spec = build_job_spec("recon", &*parsed, "/etc/x.toml");
+  LB_REQUIRE(spec.has_value());
+  std::string joined;
+  for (const auto& a : spec->argv) joined += a + " ";
+  LB_CHECK(joined.find("--explain") != std::string::npos);
+  LB_CHECK(joined.find("--keyless") != std::string::npos);
+  // Safe to expose: it prints statements and never applies them (invariant 6).
+  LB_CHECK(joined.find("--emit-repair-sql") != std::string::npos);
+  LB_CHECK(joined.find("--all") != std::string::npos);
+  LB_CHECK(joined.find("--max-diffs 50") != std::string::npos);
+  LB_CHECK(joined.find("--where id > 10") != std::string::npos);
+  // The allowlist is the point: an unrecognised key must not become a flag.
+  LB_CHECK(joined.find("nonsense") == std::string::npos);
+}
+
+// `all` reads like a mode and is not one — main implements four. Naming it would
+// produce a job that dies on an unknown verb, which is a worse answer than this.
+LB_TEST(api_job_spec_recon_refuses_a_mode_that_does_not_exist) {
+  for (const char* bad : {"all", "everything", "schemas"}) {
+    const std::string body = std::string(R"({"mode":")") + bad + "\"}";
+    auto parsed = format::parse(body);
+    LB_REQUIRE(parsed.has_value());
+    auto spec = build_job_spec("recon", &*parsed, "/etc/x.toml");
+    LB_CHECK(!spec.has_value());
+  }
+  for (const char* good : {"schema", "keys", "rows", "metrics"}) {
+    const std::string body = std::string(R"({"mode":")") + good + "\"}";
+    auto parsed = format::parse(body);
+    LB_REQUIRE(parsed.has_value());
+    LB_CHECK(build_job_spec("recon", &*parsed, "/etc/x.toml").has_value());
+  }
+}
+
+LB_TEST(api_job_spec_inspect_with_no_table_enumerates_instead_of_failing) {
+  auto listing = build_job_spec("inspect", nullptr, "/etc/x.toml");
+  LB_REQUIRE(listing.has_value());
+  std::string joined;
+  for (const auto& a : listing->argv) joined += a + " ";
+  LB_CHECK(joined.find("--list") != std::string::npos);
+
+  auto parsed = format::parse(R"({"table":"public.orders","side":"right"})");
+  LB_REQUIRE(parsed.has_value());
+  auto one = build_job_spec("inspect", &*parsed, "/etc/x.toml");
+  LB_REQUIRE(one.has_value());
+  std::string j2;
+  for (const auto& a : one->argv) j2 += a + " ";
+  LB_CHECK(j2.find("--table public.orders") != std::string::npos);
+  LB_CHECK(j2.find("--side right") != std::string::npos);
+  LB_CHECK(j2.find("--list") == std::string::npos);
 }
 
 LB_TEST(api_job_spec_rejects_a_verb_it_does_not_know) {
@@ -439,6 +520,118 @@ LB_TEST(api_settings_round_trip) {
   // on the UI.
   put.body = R"({"workers":8})";
   LB_CHECK(rig.api->handle(put).status == 400);
+}
+
+// The dashboard renders "postgres → iceberg" from these, so they have to be
+// read out of the config rather than guessed from the name.
+LB_TEST(api_reports_what_each_pipeline_is_made_of) {
+  Rig rig("lb_api_shape");
+  LB_REQUIRE(rig.ok());
+  const auto id = rig.register_pipeline("shaped",
+                                        "[source.mysql]\n"
+                                        "user = \"repl\"\n"
+                                        "server_id = 7\n"
+                                        "[sink.clickhouse]\n"
+                                        "url = \"http://127.0.0.1:8123\"\n"
+                                        "[tables]\n"
+                                        "include = [\"app.orders\"]\n");
+  LB_REQUIRE(id > 0);
+
+  auto res = rig.api->handle(get("/api/pipelines"));
+  auto j = rig.json_of(res);
+  LB_REQUIRE(j.has_value());
+  const auto* rows = j->find("pipelines")->as_array();
+  LB_REQUIRE(rows != nullptr && rows->size() == 1);
+  LB_CHECK(field((*rows)[0], "source") == "mysql");
+  LB_CHECK(field((*rows)[0], "sink") == "clickhouse");
+}
+
+// One unparsable config must not blank the list for every other pipeline: the
+// failure is a field on the row, not a 500 for the page.
+LB_TEST(api_reports_a_broken_config_as_a_field_not_a_failure) {
+  Rig rig("lb_api_badconfig");
+  LB_REQUIRE(rig.ok());
+  LB_REQUIRE(rig.register_pipeline("broken", "this is not = valid toml [[[\n") > 0);
+
+  auto res = rig.api->handle(get("/api/pipelines"));
+  LB_CHECK(res.status == 200);
+  auto j = rig.json_of(res);
+  LB_REQUIRE(j.has_value());
+  const auto* rows = j->find("pipelines")->as_array();
+  LB_REQUIRE(rows != nullptr && rows->size() == 1);
+  LB_CHECK(!field((*rows)[0], "config_error").empty());
+  LB_CHECK(field((*rows)[0], "name") == "broken");
+}
+
+// What this build can do, asked rather than assumed. The sink list comes from
+// Config::sink_table() — THE list — so a sink added there shows up here without
+// anyone remembering to update the page.
+LB_TEST(api_capabilities_reports_the_real_sinks_and_endpoint_support) {
+  Rig rig("lb_api_caps");
+  LB_REQUIRE(rig.ok());
+  auto res = rig.api->handle(get("/api/capabilities"));
+  LB_CHECK(res.status == 200);
+  auto j = rig.json_of(res);
+  LB_REQUIRE(j.has_value());
+
+  const auto* sinks = j->find("sinks");
+  LB_REQUIRE(sinks != nullptr && sinks->as_array() != nullptr);
+  // Every sink the config knows, generated rather than hand-listed.
+  const Config empty;
+  LB_CHECK(sinks->as_array()->size() == empty.sink_table().size());
+
+  const auto* modes = j->find("recon_modes");
+  LB_REQUIRE(modes != nullptr && modes->as_array() != nullptr);
+  LB_CHECK(modes->as_array()->size() == 4);
+
+  // csv and tsv are built in and must be offered whether or not DuckDB loaded;
+  // the rest are honest about what this machine can actually run.
+  const auto* endpoints = j->find("recon_endpoints");
+  LB_REQUIRE(endpoints != nullptr && endpoints->as_array() != nullptr);
+  std::string joined;
+  for (const auto& e : *endpoints->as_array()) joined += std::string(e.as_string().value_or("")) + ",";
+  LB_CHECK(joined.find("postgres") != std::string::npos);
+  LB_CHECK(joined.find("csv") != std::string::npos);
+  const bool duckdb = field(*j, "duckdb") == "true";
+  LB_CHECK(duckdb == (joined.find("parquet") != std::string::npos));
+  LB_CHECK(!field(*j, "duckdb_note").empty());
+}
+
+// The results panel reads verdicts from the job LIST, so a verdict that only
+// appeared on the detail endpoint would cost one request per row to show a pill.
+LB_TEST(api_job_list_carries_each_recon_verdict) {
+  Rig rig("lb_api_list_recon");
+  LB_REQUIRE(rig.ok());
+  const auto pipeline = rig.register_pipeline("p");
+  LB_REQUIRE(pipeline > 0);
+
+  JobRow row;
+  row.pipeline_id = pipeline;
+  row.verb = "recon";
+  auto job = rig.store->begin_job(row);
+  LB_REQUIRE(job.has_value());
+  ReconRow r;
+  r.job_id = *job;
+  r.mode = "rows";
+  r.table_name = "public.orders";
+  r.verdict = "mismatch";
+  r.findings_json = R"({"only_left":3,"only_right":1,"differing":2})";
+  LB_CHECK(rig.store->put_recon(r).has_value());
+
+  auto res = rig.api->handle(get("/api/jobs"));
+  auto j = rig.json_of(res);
+  LB_REQUIRE(j.has_value());
+  const auto* rows = j->find("jobs")->as_array();
+  LB_REQUIRE(rows != nullptr && rows->size() == 1);
+  const auto* recon = (*rows)[0].find("recon");
+  LB_REQUIRE(recon != nullptr);
+  LB_CHECK(field(*recon, "verdict") == "mismatch");
+  LB_CHECK(field(*recon, "mode") == "rows");
+  // The report is nested as real JSON, not as a string that a client would have
+  // to parse a second time.
+  const auto* findings = recon->find("findings");
+  LB_REQUIRE(findings != nullptr && findings->as_object() != nullptr);
+  LB_CHECK(field(*findings, "only_left") == "3");
 }
 
 LB_TEST(api_healthz_answers_without_touching_the_store) {

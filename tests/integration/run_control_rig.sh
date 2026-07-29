@@ -343,6 +343,7 @@ if command -v node >/dev/null 2>&1; then
   api GET /api/pipelines                          > "${WORKDIR}/payloads/pipelines.json"
   api GET "/api/jobs?limit=40"                    > "${WORKDIR}/payloads/jobs.json"
   api GET "/api/pipelines/${pipeline_id}/status"  > "${WORKDIR}/payloads/status.json"
+  api GET /api/capabilities                       > "${WORKDIR}/payloads/capabilities.json"
   RIG_DIR=$(cd "$(dirname "$0")" && pwd)
   node "${RIG_DIR}/tools/check_dashboard.js" \
        "${RIG_DIR}/../../src/lb/control/dashboard.html" "${WORKDIR}/payloads" \

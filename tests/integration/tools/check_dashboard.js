@@ -11,7 +11,8 @@
 // reading it back: a fixture I author can only confirm what I already believed.
 //
 // Usage: node check_dashboard.js <dashboard.html> <payload-dir>
-//   payload-dir must contain pipelines.json, jobs.json, status.json
+//   payload-dir must contain pipelines.json, jobs.json, status.json,
+//   capabilities.json
 
 const fs = require("fs");
 const path = require("path");
@@ -34,14 +35,20 @@ const payload = (name) =>
 const pipelines = payload("pipelines.json");
 const jobs = payload("jobs.json");
 const status = payload("status.json");
+const capabilities = payload("capabilities.json");
 
 // The element ids the page addresses. Kept explicit so a renamed id fails here
 // rather than silently rendering into nothing: assigning innerHTML to undefined
 // throws, but a stub that invents elements on demand would swallow it.
 const ids = [
-  "subtitle", "clock", "banner", "pipelines", "jobs", "log", "log-section",
-  "log-title", "recon-pipeline", "recon-mode", "recon-table", "recon-go",
-  "recon-note",
+  "subtitle", "clock", "caps", "banner", "jobs", "log", "log-section", "log-title",
+  "tab-ingestion", "tab-recon", "view-ingestion", "view-recon",
+  "pipelines",
+  "recon-scope", "recon-pipeline", "recon-mode", "recon-table", "recon-left",
+  "recon-right", "recon-right-table", "recon-where", "recon-go", "recon-inspect",
+  "recon-endpoints", "recon-results",
+  "wrap-pipeline", "wrap-left", "wrap-right",
+  "opt-explain", "opt-keyless", "opt-all", "opt-repair",
 ];
 
 const elements = {};
@@ -58,6 +65,10 @@ const makeElement = (id) => ({
   addEventListener() {},
   insertAdjacentHTML(_where, text) { this.innerHTML += text; },
   closest() { return null; },
+  // The page toggles sections and tab state through these.
+  classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+  setAttribute() {},
+  options: [],
 });
 for (const id of ids) elements[id] = makeElement(id);
 
@@ -80,6 +91,7 @@ global.fetch = async (url) => {
     url === "/api/pipelines" ? pipelines :
     url.startsWith("/api/jobs?") || url === "/api/jobs" ? jobs :
     /^\/api\/pipelines\/\d+\/status$/.test(url) ? status :
+    url === "/api/capabilities" ? capabilities :
     null;
   return {
     ok: body !== null,
@@ -124,8 +136,13 @@ setTimeout(() => {
   if (pipelines.pipelines.length) {
     check(pipeHtml.includes(status.lag_human),
           `live lag '${status.lag_human}' did not reach the pipeline row`);
-    check(pipeHtml.includes("Start") && pipeHtml.includes("Snapshot"),
-          "the pipeline actions are missing");
+    // Start and Stop are mutually exclusive — a pipeline with a live `run` job
+    // offers Stop — so assert the always-present actions plus exactly one of the
+    // pair, rather than pinning whichever state the rig happened to leave.
+    check(pipeHtml.includes("Snapshot") && pipeHtml.includes("Check") &&
+          pipeHtml.includes("Reconcile"), "the pipeline actions are missing");
+    check(pipeHtml.includes("Start") !== pipeHtml.includes("Stop"),
+          "a pipeline row offers both Start and Stop, or neither");
   }
 
   // Jobs, including the states that only a real run produces.
@@ -149,6 +166,41 @@ setTimeout(() => {
     }
   }
 
+  // Both axes have to be rendered, not just ingestion.
+  const reconHtml = elements["recon-results"].innerHTML;
+  const reconRuns = jobs.jobs.filter((j) => j.verb === "recon" || j.verb === "inspect");
+  for (const j of reconRuns.slice(0, 10)) {
+    check(reconHtml.includes(`#${j.id}`),
+          `reconciliation run ${j.id} is not in the results panel`);
+    if (j.recon) {
+      check(reconHtml.includes(j.recon.verdict),
+            `recon verdict '${j.recon.verdict}' missing from the results panel`);
+    }
+  }
+  if (!reconRuns.length) {
+    check(reconHtml.includes("No comparison"), "the results panel has no empty state");
+  }
+
+  // What is offered must match what this build can do. Offering an endpoint the
+  // machine cannot load is a lie the page tells confidently.
+  const modeCount = elements["recon-mode"].innerHTML.match(/<option/g)?.length || 0;
+  check(modeCount === capabilities.recon_modes.length,
+        `recon offers ${modeCount} modes, capabilities report ${capabilities.recon_modes.length}`);
+  const endpointText = elements["recon-endpoints"].textContent || "";
+  for (const e of capabilities.recon_endpoints) {
+    check(endpointText.includes(e), `endpoint '${e}' is not shown as available`);
+  }
+  check(capabilities.duckdb || !endpointText.includes("parquet"),
+        "parquet is offered although libduckdb is not loadable here");
+
+  // The pipeline row must say what it connects, or the operator has to open the
+  // TOML to find out.
+  for (const p of pipelines.pipelines) {
+    if (p.source) check(pipeHtml.includes(p.source), `source '${p.source}' not shown`);
+    if (p.sink) check(pipeHtml.includes(p.sink), `sink '${p.sink}' not shown`);
+  }
+
+  check(requested.includes("/api/capabilities"), "the page never asked what this build supports");
   check(requested.includes("/api/pipelines"), "the page never asked for pipelines");
   check(requested.some((u) => u.startsWith("/api/jobs")), "the page never asked for jobs");
   check(requested.some((u) => /status$/.test(u)), "the page never asked for live status");
@@ -160,5 +212,5 @@ setTimeout(() => {
   }
   console.log(`dashboard render check passed ` +
               `(${pipelines.pipelines.length} pipeline(s), ${jobs.jobs.length} job(s), ` +
-              `${requested.length} request(s))`);
+              `${reconRuns.length} recon run(s), ${requested.length} request(s))`);
 }, 200);

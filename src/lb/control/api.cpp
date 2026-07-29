@@ -5,6 +5,7 @@
 #include <fstream>
 
 #include "lb/config.hpp"
+#include "lb/recon/duckdb_api.hpp"
 #include "lb/source/ops.hpp"
 #include "lb/status.hpp"
 
@@ -55,7 +56,14 @@ std::optional<std::int64_t> parse_id(std::string_view s) {
   return v;
 }
 
-std::string job_json(const JobRow& j, bool live) {
+std::string recon_json(const ReconRow& r) {
+  return "{" + kv("mode", r.mode) + "," + kv("table", r.table_name) + "," +
+         kv("left", r.left_uri) + "," + kv("right", r.right_uri) + "," +
+         kv("verdict", r.verdict) + "," + q("findings") + ":" +
+         (r.findings_json.empty() ? "null" : r.findings_json) + "}";
+}
+
+std::string job_json(const JobRow& j, bool live, const ReconRow* recon = nullptr) {
   std::string out = "{" + kn("id", j.id) + "," + kn("pipeline_id", j.pipeline_id) + "," +
                     kv("verb", j.verb) + "," + kv("state", to_string(j.state)) + "," +
                     kn("pid", j.pid) + "," + kn("started_at", j.started_at) + "," +
@@ -66,13 +74,51 @@ std::string job_json(const JobRow& j, bool live) {
   if (j.ended_at) out += "," + kn("ended_at", *j.ended_at);
   if (j.exit_code) out += "," + kn("exit_code", *j.exit_code);
   if (j.term_signal) out += "," + kn("term_signal", *j.term_signal);
+  if (recon) out += "," + q("recon") + ":" + recon_json(*recon);
   return out + "}";
 }
 
-std::string pipeline_json(const PipelineRow& p) {
-  return "{" + kn("id", p.id) + "," + kv("name", p.name) + "," +
-         kv("config_path", p.config_path) + "," + kb("inline_config", !p.config_toml.empty()) +
-         "," + kn("created_at", p.created_at) + "}";
+// What the pipeline is actually made of, so the dashboard can say
+// "postgres → iceberg" instead of leaving the operator to open the TOML.
+//
+// The config is read rather than cached at registration, and a config that will
+// not load is reported as a field rather than failing the whole list: one
+// unparsable file must not blank the page for every other pipeline.
+struct PipelineShape {
+  std::string source;
+  std::string sink;
+  std::string config_error;
+};
+
+PipelineShape shape_of(const PipelineRow& row) {
+  PipelineShape shape;
+  // Inline TOML is parsed in memory rather than written out: this runs on every
+  // list request, and a GET that writes files to answer is a side effect nobody
+  // asked for.
+  auto cfg = !row.config_toml.empty()
+                 ? Config::parse_toml(row.config_toml, "pipeline '" + row.name + "'")
+                 : row.config_path.empty()
+                       ? std::expected<Config, Error>(
+                             std::unexpected(Error{ErrorClass::config, "no config"}))
+                       : Config::load(row.config_path);
+  if (!cfg) {
+    shape.config_error = cfg.error().message;
+    return shape;
+  }
+  shape.source = cfg->source_kind == SourceKind::postgres ? "postgres" : "mysql";
+  shape.sink = std::string(cfg->configured_sink());
+  if (shape.sink.empty()) shape.sink = "none";
+  return shape;
+}
+
+std::string pipeline_json(const PipelineRow& p, const PipelineShape& shape) {
+  std::string out = "{" + kn("id", p.id) + "," + kv("name", p.name) + "," +
+                    kv("config_path", p.config_path) + "," +
+                    kb("inline_config", !p.config_toml.empty()) + "," +
+                    kn("created_at", p.created_at) + "," + kv("source", shape.source) + "," +
+                    kv("sink", shape.sink);
+  if (!shape.config_error.empty()) out += "," + kv("config_error", shape.config_error);
+  return out + "}";
 }
 
 std::string status_json(const PipelineStatus& s) {
@@ -198,16 +244,53 @@ std::expected<JobSpec, Error> build_job_spec(const std::string& verb, const form
     }
     return spec;
   }
+  if (verb == "inspect") {
+    const std::string table = string_member(args, "table");
+    spec.argv = {"inspect", "--config", config_path, "--json"};
+    const std::string side = string_member(args, "side");
+    if (side == "right") spec.argv.emplace_back("--side"), spec.argv.emplace_back("right");
+    if (table.empty()) {
+      spec.argv.emplace_back("--list");  // no table means "enumerate what is there"
+    } else {
+      if (!plausible_table_name(table)) {
+        return std::unexpected(Error{ErrorClass::config, "not a usable table name"});
+      }
+      spec.table = table;
+      spec.argv.emplace_back("--table");
+      spec.argv.emplace_back(table);
+    }
+    return spec;
+  }
   if (verb == "recon") {
     std::string mode = string_member(args, "mode");
     if (mode.empty()) mode = "schema";
-    if (mode != "schema" && mode != "keys" && mode != "rows" && mode != "metrics" &&
-        mode != "all") {
-      return std::unexpected(
-          Error{ErrorClass::config, "unknown recon mode '" + mode + "'"});
+    // `all` is not a real mode — main implements four. Naming it here would
+    // produce a job that fails on an unknown verb, which is a worse answer than
+    // saying so now.
+    if (mode != "schema" && mode != "keys" && mode != "rows" && mode != "metrics") {
+      return std::unexpected(Error{
+          ErrorClass::config,
+          "unknown recon mode '" + mode + "' (schema, keys, rows, metrics)"});
     }
     spec.recon_mode = mode;
     spec.argv = {"recon", mode, "--config", config_path, "--json"};
+
+    // Ad-hoc endpoints. Recon's whole point is that either side may be a
+    // database, a file or an object store, so the dashboard has to be able to
+    // name them — a URI is the only complete description of a peer, and with
+    // both given no config file is needed at all.
+    for (const auto& [key, flag] : {std::pair{"left", "--left"}, std::pair{"right", "--right"}}) {
+      const std::string uri = string_member(args, key);
+      if (uri.empty()) continue;
+      if (uri.find("://") == std::string::npos) {
+        return std::unexpected(Error{ErrorClass::config,
+                                     std::string(key) + " must be a URI like " +
+                                         "postgres://user@host/db or parquet:///data/x.parquet"});
+      }
+      spec.argv.emplace_back(flag);
+      spec.argv.emplace_back(uri);
+    }
+
     const std::string table = string_member(args, "table");
     if (!table.empty()) {
       if (!plausible_table_name(table)) {
@@ -216,6 +299,47 @@ std::expected<JobSpec, Error> build_job_spec(const std::string& verb, const form
       spec.table = table;
       spec.argv.emplace_back("--table");
       spec.argv.emplace_back(table);
+    }
+    const std::string right_table = string_member(args, "right_table");
+    if (!right_table.empty()) {
+      if (!plausible_table_name(right_table)) {
+        return std::unexpected(Error{ErrorClass::config, "not a usable right table name"});
+      }
+      spec.argv.emplace_back("--right-table");
+      spec.argv.emplace_back(right_table);
+    }
+
+    // Boolean flags, allowlisted by name. `--emit-repair-sql` is included
+    // deliberately: it prints statements and never applies them (invariant 6),
+    // so exposing it costs nothing and the operator would otherwise have to drop
+    // to a shell for the one output they most want.
+    const std::pair<const char*, const char*> switches[] = {
+        {"explain", "--explain"},
+        {"keyless", "--keyless"},
+        {"emit_repair_sql", "--emit-repair-sql"},
+        {"show_all_columns", "--all"},
+        {"force", "--force"},
+    };
+    for (const auto& [key, flag] : switches) {
+      const auto* v = member(args, key);
+      if (v && v->as_bool().value_or(false)) spec.argv.emplace_back(flag);
+    }
+    if (const auto* n = member(args, "max_diffs")) {
+      if (const auto v = n->as_u64(); v && *v > 0 && *v <= 100000) {
+        spec.argv.emplace_back("--max-diffs");
+        spec.argv.emplace_back(std::to_string(*v));
+      }
+    }
+    // A shared predicate goes to both sides verbatim. It is SQL by design, it
+    // reaches a flag rather than a shell, and recon never writes — so the blast
+    // radius of a bad one is a failed read.
+    const std::string where = string_member(args, "where");
+    if (!where.empty()) {
+      if (where.size() > 4000) {
+        return std::unexpected(Error{ErrorClass::config, "that predicate is implausibly long"});
+      }
+      spec.argv.emplace_back("--where");
+      spec.argv.emplace_back(where);
     }
     return spec;
   }
@@ -248,6 +372,7 @@ HttpServerResponse Api::route_api(const HttpServerRequest& req,
   if (seg[1] == "pipelines") return pipelines(req, seg);
   if (seg[1] == "jobs") return jobs(req, seg);
   if (seg[1] == "settings") return settings(req);
+  if (seg[1] == "capabilities") return capabilities(req);
   return fail(404, "no such endpoint");
 }
 
@@ -285,7 +410,7 @@ HttpServerResponse Api::pipelines(const HttpServerRequest& req,
       std::string body = "{\"pipelines\":[";
       for (std::size_t i = 0; i < rows->size(); ++i) {
         if (i) body += ",";
-        body += pipeline_json((*rows)[i]);
+        body += pipeline_json((*rows)[i], shape_of((*rows)[i]));
       }
       return HttpServerResponse::json(200, body + "]}");
     }
@@ -305,7 +430,7 @@ HttpServerResponse Api::pipelines(const HttpServerRequest& req,
       if (!id) return from_error(id.error());
       auto saved = store_.pipeline(*id);
       if (!saved || !saved->has_value()) return fail(500, "pipeline vanished after writing it");
-      return HttpServerResponse::json(201, pipeline_json(**saved));
+      return HttpServerResponse::json(201, pipeline_json(**saved, shape_of(**saved)));
     }
     return fail(405, "method not allowed here");
   }
@@ -319,7 +444,10 @@ HttpServerResponse Api::pipelines(const HttpServerRequest& req,
 
   // /api/pipelines/{id}
   if (seg.size() == 3) {
-    if (req.method == "GET") return HttpServerResponse::json(200, pipeline_json(pipeline));
+    if (req.method == "GET") {
+      return HttpServerResponse::json(200,
+                                     pipeline_json(pipeline, shape_of(pipeline)));
+    }
     if (req.method == "DELETE") {
       // Refuse while something is running under it: the cascade would delete
       // the job row out from under a live process, and the supervisor would
@@ -343,7 +471,9 @@ HttpServerResponse Api::pipelines(const HttpServerRequest& req,
       std::string body = "{\"jobs\":[";
       for (std::size_t i = 0; i < rows->size(); ++i) {
         if (i) body += ",";
-        body += job_json((*rows)[i], supervisor_.is_running((*rows)[i].id));
+        auto recon = store_.recon((*rows)[i].id);
+        const ReconRow* r = (recon && recon->has_value()) ? &**recon : nullptr;
+        body += job_json((*rows)[i], supervisor_.is_running((*rows)[i].id), r);
       }
       return HttpServerResponse::json(200, body + "]}");
     }
@@ -426,10 +556,10 @@ HttpServerResponse Api::start_job(const HttpServerRequest& req, std::int64_t pip
   auto job_id = supervisor_.start(request);
   if (!job_id) return from_error(job_id.error());
 
-  if (verb == "recon") {
+  if (verb == "recon" || verb == "inspect") {
     ReconRow r;
     r.job_id = *job_id;
-    r.mode = spec->recon_mode;
+    r.mode = spec->recon_mode.empty() ? "inspect" : spec->recon_mode;
     r.table_name = spec->table;
     r.verdict = "running";
     (void)store_.put_recon(r);
@@ -458,7 +588,9 @@ HttpServerResponse Api::jobs(const HttpServerRequest& req, const std::vector<std
     std::string body = "{\"jobs\":[";
     for (std::size_t i = 0; i < rows->size(); ++i) {
       if (i) body += ",";
-      body += job_json((*rows)[i], supervisor_.is_running((*rows)[i].id));
+      auto recon = store_.recon((*rows)[i].id);
+      const ReconRow* r = (recon && recon->has_value()) ? &**recon : nullptr;
+      body += job_json((*rows)[i], supervisor_.is_running((*rows)[i].id), r);
     }
     return HttpServerResponse::json(200, body + "]}");
   }
@@ -472,15 +604,9 @@ HttpServerResponse Api::jobs(const HttpServerRequest& req, const std::vector<std
   // /api/jobs/{id}
   if (seg.size() == 3) {
     if (req.method != "GET") return fail(405, "method not allowed here");
-    std::string body = job_json(**row, supervisor_.is_running(*id));
-    if (auto recon = store_.recon(*id); recon && recon->has_value()) {
-      body.pop_back();  // reopen the object to nest the recon result
-      body += ",\"recon\":{" + kv("mode", (*recon)->mode) + "," +
-              kv("table", (*recon)->table_name) + "," + kv("verdict", (*recon)->verdict) + "," +
-              q("findings") + ":" +
-              ((*recon)->findings_json.empty() ? "null" : (*recon)->findings_json) + "}}";
-    }
-    return HttpServerResponse::json(200, body);
+    auto recon = store_.recon(*id);
+    const ReconRow* r = (recon && recon->has_value()) ? &**recon : nullptr;
+    return HttpServerResponse::json(200, job_json(**row, supervisor_.is_running(*id), r));
   }
 
   // /api/jobs/{id}/log?from=<seq>
@@ -515,6 +641,45 @@ HttpServerResponse Api::jobs(const HttpServerRequest& req, const std::vector<std
   }
 
   return fail(404, "no such endpoint");
+}
+
+// What this build can actually do, asked rather than assumed.
+//
+// The dashboard needs it for two honest reasons. The sink list is generated from
+// `Config::sink_table()` — THE list — so a sink added there appears here without
+// anyone remembering to update a <select>. And the file formats depend on whether
+// `libduckdb` can be dlopen'd *on this machine*: a fully static binary cannot
+// dlopen anything, so offering an operator a Parquet comparison it can never run
+// would be a lie the page tells confidently.
+HttpServerResponse Api::capabilities(const HttpServerRequest& req) {
+  if (req.method != "GET") return fail(405, "method not allowed here");
+
+  const Config empty;
+  std::string sinks;
+  for (const auto& [name, _] : empty.sink_table()) {
+    if (!sinks.empty()) sinks += ",";
+    sinks += q(name);
+  }
+
+  const bool duckdb = recon::DuckDb::available();
+  std::string endpoints = q("postgres") + "," + q("mysql") + "," + q("clickhouse") + "," +
+                          q("csv") + "," + q("tsv");
+  if (duckdb) {
+    endpoints += "," + q("parquet") + "," + q("json") + "," + q("xlsx") + "," + q("iceberg");
+  }
+
+  std::string body = "{";
+  body += q("verbs") + ":[" + q("run") + "," + q("snapshot") + "," + q("resync") + "," +
+          q("check") + "," + q("recon") + "," + q("inspect") + "],";
+  body += q("recon_modes") + ":[" + q("schema") + "," + q("keys") + "," + q("rows") + "," +
+          q("metrics") + "],";
+  body += q("sources") + ":[" + q("postgres") + "," + q("mysql") + "],";
+  body += q("sinks") + ":[" + sinks + "],";
+  body += q("recon_endpoints") + ":[" + endpoints + "],";
+  body += kb("duckdb", duckdb) + ",";
+  body += kv("duckdb_note", duckdb ? "file and object-store endpoints available"
+                                   : "libduckdb not loadable here: csv and tsv only");
+  return HttpServerResponse::json(200, body + "}");
 }
 
 HttpServerResponse Api::settings(const HttpServerRequest& req) {

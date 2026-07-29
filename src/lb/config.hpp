@@ -285,6 +285,11 @@ struct Config {
   ReconConfig recon;
 
   static std::expected<Config, Error> load(const std::string& path);
+  // Same, for a config that lives in memory rather than on disk — a pipeline
+  // registered through the control plane has TOML and no file. `label` only
+  // names it in error messages.
+  static std::expected<Config, Error> parse_toml(std::string_view text,
+                                                const std::string& label = "config");
 
   // Semantic checks that need no network: required fields, slot name syntax,
   // at least one sink, parsable memory limit, known snowflake mode.

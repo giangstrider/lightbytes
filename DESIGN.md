@@ -403,8 +403,8 @@ in §18. One verb, `serve`, and two clients of the API it exposes.
 | **C1** | ✅ shipped | The admin listener grown into a real HTTP server: methods, query strings, bodies read to completion across packets and bounded, handler-chosen status and content type, per-connection timeouts, `FD_CLOEXEC` so a spawned job cannot inherit the socket, and constant-time token comparison. It had **no tests at all** before; it has 25. `/metrics` and `/healthz` are byte-identical, which the rig asserts |
 | **C2** | ✅ shipped | The job supervisor: `posix_spawn` into its own process group, output pumped off both pipes and line-capped into the store, `waitpid(WNOHANG)` reaping from the loop rather than a `SIGCHLD` handler (a SQLite lock taken from a signal handler is a deadlock waiting for a quiet afternoon), SIGTERM-then-SIGKILL with the escalation sent to the group, a bounded drain so a grandchild holding the pipe cannot leave a dead job displayed as running, and `(pid, start_tick)` adoption so a reused pid is never mistaken for a job |
 | **C3** | ✅ shipped | The API of §18.5, `serve`, and the `jobs`/`start`/`stop`/`pipelines` CLI clients. `run_control_rig.sh` covers 13 phases against a live PG17, including both kill directions. Exit code **23 `control_unreachable`** appended to the taxonomy: nothing is wrong with the pipeline, there is simply no `serve` listening |
-| **C4** | ✅ shipped | The dashboard: one HTML file, vanilla JS, no npm and no CDN, embedded into the binary by a CMake step so there is no "install the web assets" phase. **Asserted, not looked at** — see `docs/STATUS.md` |
-| **C5** | ⬜ not started | The control rig across PG 13–16 and against a MySQL source; a browser pass over the dashboard; `--emit-repair-sql` and recon findings rendered as a table rather than raw JSON |
+| **C4** | ✅ shipped | The dashboard (§18.7): one HTML file, vanilla JS, no npm and no CDN, embedded into the binary by a CMake step so there is no "install the web assets" phase. **Two sections — ingestion and reconciliation — as peers**, sharing one job history. What it offers is read from `/api/capabilities` rather than hardcoded, so a sink added to `Config::sink_table()` or a DuckDB that will not load on this machine both show up honestly. Its render path is exercised against the rig's own live payloads; its *appearance* is still unverified — see `docs/STATUS.md` |
+| **C5** | ⬜ not started | The control rig across PG 14–16 (13 and 17 are done) and against a MySQL source; a browser pass over the dashboard; recon result shapes rendered per mode rather than by recognising common keys |
 
 Warehouse endpoints (Snowflake, BigQuery, Databricks) inherit the EXPERIMENTAL
 banner their sinks carry — a recon endpoint against an account nobody has is no
@@ -1024,17 +1024,43 @@ mistake that parked `static-musl` for a milestone.
 ### 18.5 Surface
 
 ```
-GET    /api/pipelines                  list, with last job summary
+GET    /api/capabilities               what THIS build can do (see below)
+GET    /api/pipelines                  list, each with its source → sink
 POST   /api/pipelines                  register (config path, or inline TOML)
 GET    /api/pipelines/{id}/status      live status() — lag, watermark, slot health
 GET    /api/pipelines/{id}/check       live preflights
-POST   /api/pipelines/{id}/jobs        {verb: run|snapshot|resync|check|recon, args}
-GET    /api/jobs?state=&pipeline=      history
+GET    /api/pipelines/{id}/doctor      findings with remediation
+POST   /api/pipelines/{id}/jobs        {verb, args} — see the verb table below
+GET    /api/jobs?state=&pipeline=      history, each recon run carrying its verdict
 GET    /api/jobs/{id}                  one job
 GET    /api/jobs/{id}/log?from=<seq>   incremental tail
 POST   /api/jobs/{id}/stop             SIGTERM, then SIGKILL after a grace period
 GET    /api/settings · PUT /api/settings
 ```
+
+Verbs, and the arguments each accepts — an allowlist, and typed:
+
+| Verb | Arguments |
+|---|---|
+| `run` | none (`--admin-port 0` is forced: the child must not fight `serve` for the port) |
+| `snapshot` | `resume`, `workers` |
+| `resync` | `table` (required), `drop_replaced` |
+| `check` | none |
+| `inspect` | `table` (absent means `--list`), `side` |
+| `recon` | `mode` (schema/keys/rows/metrics), `table`, `right_table`, `left`, `right` (URIs), `where`, `explain`, `keyless`, `show_all_columns`, `emit_repair_sql`, `max_diffs`, `force` |
+
+`recon`'s `left`/`right` are what make the second axis reachable from the API at
+all: either peer may be a database, a file or an object store, and a URI is the
+only complete description of one. `--emit-repair-sql` is exposed deliberately —
+it prints statements and never applies them (§17.10, invariant 6), so the
+operator would otherwise have to drop to a shell for the output they most want.
+
+**`/api/capabilities` exists so the surface never lies about itself.** The sink
+list is generated from `Config::sink_table()` — THE list — so a sink added there
+appears without anyone remembering to update a form. The recon endpoint list
+depends on whether `libduckdb` can be `dlopen`'d *on this machine*: a fully
+static binary cannot dlopen anything (§17.8), so a page that offered a Parquet
+comparison there would be confidently wrong. Asked, not assumed.
 
 `/metrics` and `/healthz` keep their existing behaviour byte for byte: they are
 a shipped Prometheus contract, and this listener is the one serving them.
@@ -1055,4 +1081,45 @@ path, so nothing here can be made to mean something else by quoting.
 
 `/healthz` stays unauthenticated, because a health check that needs a credential
 is a health check that fails for the wrong reason.
+
+### 18.7 The dashboard: two axes, side by side
+
+One `dashboard.html`: vanilla JS, no framework, no npm, no CDN, converted to a
+`constexpr std::string_view` by a CMake step so it ships inside the binary. There
+is no "install the web assets" phase, and nothing is fetched at load — which
+matters because an air-gapped host is the normal case for this tool, and a page
+that reaches for a CDN is blank there.
+
+**Two sections, because the product has two axes and they are peers** — not one
+nested inside the other:
+
+- **Ingestion.** Every pipeline as `source → sink`, read from its config so an
+  operator does not open the TOML to learn what connects to what. Live lag, what
+  the capture is retaining *in that source's own vocabulary* (a Postgres slot
+  pins WAL; a MySQL binlog expires on the server's own schedule — calling both
+  "slot" would hide the most important operational difference there is), the
+  destination watermark, and start/stop/snapshot/resync/check.
+- **Reconciliation.** A comparison built either from a registered pipeline
+  (source ↔ sink, which needs no extra configuration) or from two endpoint URIs
+  the operator names — a database, a file, an object store. Mode, table, right
+  table, a shared predicate, and the `explain`/`keyless`/`all`/repair-SQL
+  switches. Findings render as a table: severity, column, message, with counts as
+  chips. Anything the renderer does not recognise is shown as formatted JSON
+  rather than dropped, because a panel that silently omits a finding is worse than
+  one that shows it raw.
+
+Both kinds of run share **one job history**, tagged `ingest` or `recon`. That is
+what makes "the pipeline was still catching up when that comparison ran" visible
+at all — §17.7's lag-versus-drift question, answerable by looking rather than by
+remembering.
+
+What the page offers is asked, never assumed: it reads `/api/capabilities` and
+renders the modes and endpoints *this* build reports. Polling, not websockets —
+`/api/jobs/{id}/log?from=N` exists precisely so a short poll suffices.
+
+The render path is exercised by `tests/integration/tools/check_dashboard.js`,
+which runs the page's own script under node against the payloads the rig's live
+`serve` just produced. It cannot see layout or CSS and does not claim to; what it
+covers is the failure most likely to go unnoticed — a render function that throws
+on a shape the server actually produces, leaving a panel stuck on "loading…".
 - SIMD: github.com/google/highway · simdjson.org · lemire.me (UTF-8, number parsing, integer decoding) · rigtorp.se/ringbuffer

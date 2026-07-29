@@ -7,9 +7,20 @@
   is also a client of /api/* like any other — it reads nothing the CLI cannot
   read, and calls nothing the CLI cannot call.
 
+  Two sections, because the product has two axes (DESIGN §14, §17) and they are
+  peers rather than one nested in the other:
+
+    Ingestion       — pipelines: source → sink, lag, slot health, start/stop
+    Reconciliation  — compare two peers, either of which may be a database, a
+                      file or an object store; findings rendered, not dumped
+
+  What is offered is asked, never assumed: /api/capabilities reports the sinks
+  this build knows and whether libduckdb could be dlopen'd here, so the page
+  never presents a Parquet comparison on a static binary that cannot run one.
+
   Polling, not websockets: /api/jobs/{id}/log?from=<seq> exists precisely so a
-  one-second poll is sufficient, and a second protocol would have to be kept
-  correct for no gain at this scale.
+  short poll is sufficient, and a second protocol would have to be kept correct
+  for no gain at this scale.
 -->
 <html lang="en">
 <head>
@@ -20,12 +31,14 @@
   :root {
     --bg: #fbfbfa; --panel: #fff; --ink: #1a1a19; --muted: #6b6b66;
     --line: #e4e4e0; --accent: #2d6a4f; --warn: #9a6700; --bad: #b42318;
+    --chip: #f2f2ef;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #16171a; --panel: #1e2024; --ink: #e8e8e6; --muted: #9a9a95;
       --line: #2e3138; --accent: #6ac48a; --warn: #e3b341; --bad: #f27a70;
+      --chip: #262930;
     }
   }
   * { box-sizing: border-box; }
@@ -34,43 +47,71 @@
     font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
   }
   header {
-    display: flex; align-items: baseline; gap: 12px;
+    display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;
     padding: 14px 20px; border-bottom: 1px solid var(--line);
   }
   header h1 { font-size: 15px; margin: 0; letter-spacing: .02em; }
   header .sub { color: var(--muted); font-size: 12px; }
   header .spacer { flex: 1; }
-  main { padding: 20px; display: grid; gap: 20px; max-width: 1100px; }
+  nav { display: flex; gap: 4px; padding: 0 20px; border-bottom: 1px solid var(--line); }
+  nav button {
+    background: none; border: none; border-bottom: 2px solid transparent;
+    padding: 9px 12px; font: inherit; font-size: 13px; color: var(--muted);
+    cursor: pointer;
+  }
+  nav button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
+  main { padding: 20px; display: grid; gap: 20px; max-width: 1140px; }
   section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
   section > h2 {
     font-size: 12px; text-transform: uppercase; letter-spacing: .07em;
     color: var(--muted); margin: 0; padding: 12px 16px; border-bottom: 1px solid var(--line);
+    display: flex; gap: 8px; align-items: baseline;
   }
+  section > h2 .hint { text-transform: none; letter-spacing: 0; font-size: 11px; }
   .body { padding: 14px 16px; }
   table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 8px 16px; border-bottom: 1px solid var(--line); }
+  th, td { text-align: left; padding: 8px 16px; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
   tr:last-child td { border-bottom: none; }
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   .mono { font-family: var(--mono); font-size: 12px; }
+  .flow { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .flow b { color: var(--ink); font-weight: 600; }
   .pill {
     display: inline-block; padding: 1px 8px; border-radius: 999px;
-    font-size: 11px; font-weight: 600; border: 1px solid var(--line);
+    font-size: 11px; font-weight: 600; border: 1px solid var(--line); white-space: nowrap;
   }
   .pill.running { color: var(--accent); border-color: currentColor; }
   .pill.exited  { color: var(--muted); }
   .pill.bad     { color: var(--bad); border-color: currentColor; }
   .pill.warn    { color: var(--warn); border-color: currentColor; }
-  button {
+  .chip {
+    display: inline-block; padding: 1px 7px; border-radius: 4px; background: var(--chip);
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+  }
+  button.act {
     font: inherit; font-size: 12px; padding: 4px 10px; cursor: pointer;
     background: transparent; color: var(--ink);
     border: 1px solid var(--line); border-radius: 6px;
   }
-  button:hover { border-color: var(--muted); }
-  button.danger:hover { color: var(--bad); border-color: currentColor; }
-  button:disabled { opacity: .4; cursor: default; }
+  button.act:hover { border-color: var(--muted); }
+  button.act.primary { border-color: var(--accent); color: var(--accent); }
+  button.act.danger:hover { color: var(--bad); border-color: currentColor; }
+  button.act:disabled { opacity: .4; cursor: default; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  label.field { display: grid; gap: 4px; font-size: 11px; text-transform: uppercase;
+                letter-spacing: .06em; color: var(--muted); }
   .muted { color: var(--muted); }
+  input, select, textarea {
+    font: inherit; font-size: 13px; padding: 5px 8px; color: var(--ink); width: 100%;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+  }
+  textarea { font-family: var(--mono); font-size: 12px; min-height: 58px; resize: vertical; }
+  .checks { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--ink); }
+  .checks label { display: flex; gap: 5px; align-items: center; text-transform: none;
+                  letter-spacing: 0; color: var(--ink); }
+  .checks input { width: auto; }
   pre.log {
     margin: 0; padding: 12px 16px; max-height: 340px; overflow: auto;
     font-family: var(--mono); font-size: 12px; line-height: 1.45;
@@ -83,10 +124,7 @@
     margin: 0 20px; padding: 10px 14px; border-radius: 8px;
     border: 1px solid var(--bad); color: var(--bad); font-size: 13px;
   }
-  input, select {
-    font: inherit; font-size: 12px; padding: 4px 8px; color: var(--ink);
-    background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
-  }
+  .hidden { display: none; }
 </style>
 </head>
 <body>
@@ -94,36 +132,85 @@
   <h1>lightbytes</h1>
   <span class="sub" id="subtitle">control plane</span>
   <span class="spacer"></span>
+  <span class="sub mono" id="caps"></span>
   <span class="sub mono" id="clock"></span>
 </header>
+
+<nav>
+  <button id="tab-ingestion" aria-selected="true">Ingestion</button>
+  <button id="tab-recon" aria-selected="false">Reconciliation</button>
+</nav>
 
 <div id="banner"></div>
 
 <main>
-  <section>
-    <h2>Pipelines</h2>
-    <div id="pipelines"><div class="empty">loading…</div></div>
-  </section>
+  <!-- ------------------------------------------------------- Ingestion -->
+  <div id="view-ingestion">
+    <section>
+      <h2>Pipelines <span class="hint muted">source → sink, read live from the destination</span></h2>
+      <div id="pipelines"><div class="empty">loading…</div></div>
+    </section>
+  </div>
 
-  <section>
-    <h2>Reconciliation</h2>
-    <div class="body row">
-      <select id="recon-pipeline"></select>
-      <select id="recon-mode">
-        <option value="schema">schema</option>
-        <option value="keys">keys</option>
-        <option value="rows">rows</option>
-        <option value="metrics">metrics</option>
-        <option value="all">all</option>
-      </select>
-      <input id="recon-table" placeholder="public.orders" size="20">
-      <button id="recon-go">Compare</button>
-      <span class="muted" id="recon-note"></span>
-    </div>
-  </section>
+  <!-- -------------------------------------------------- Reconciliation -->
+  <div id="view-recon" class="hidden">
+    <section>
+      <h2>Compare two peers
+        <span class="hint muted">either side may be a database, a file or an object store</span>
+      </h2>
+      <div class="body">
+        <div class="grid2">
+          <label class="field">Against
+            <select id="recon-scope">
+              <option value="pipeline">a pipeline (source ↔ sink)</option>
+              <option value="uris">two endpoints I name</option>
+            </select>
+          </label>
+          <label class="field" id="wrap-pipeline">Pipeline
+            <select id="recon-pipeline"></select>
+          </label>
+          <label class="field">What to compare
+            <select id="recon-mode"></select>
+          </label>
+          <label class="field">Table
+            <input id="recon-table" placeholder="public.orders">
+          </label>
+          <label class="field hidden" id="wrap-left">Left
+            <input id="recon-left" placeholder="postgres://user@host:5432/app">
+          </label>
+          <label class="field hidden" id="wrap-right">Right
+            <input id="recon-right" placeholder="parquet:///data/orders.parquet">
+          </label>
+          <label class="field">Right table <span class="muted">(if it differs)</span>
+            <input id="recon-right-table" placeholder="ORDERS">
+          </label>
+          <label class="field">Where <span class="muted">(applied to both sides)</span>
+            <input id="recon-where" placeholder="created_at &gt;= '2026-01-01'">
+          </label>
+        </div>
+        <div class="body checks" style="padding-left:0">
+          <label><input type="checkbox" id="opt-explain"> explain <span class="muted">— name the differing columns</span></label>
+          <label><input type="checkbox" id="opt-keyless"> keyless <span class="muted">— compare as multisets</span></label>
+          <label><input type="checkbox" id="opt-all"> all columns</label>
+          <label><input type="checkbox" id="opt-repair"> emit repair SQL <span class="muted">— printed, never run</span></label>
+        </div>
+        <div class="row">
+          <button class="act primary" id="recon-go">Compare</button>
+          <button class="act" id="recon-inspect">Inspect schema</button>
+          <span class="muted mono" id="recon-endpoints"></span>
+        </div>
+      </div>
+    </section>
 
+    <section>
+      <h2>Results <span class="hint muted">clean · mismatch · incomparable are three different answers</span></h2>
+      <div id="recon-results"><div class="empty">No comparison has run yet.</div></div>
+    </section>
+  </div>
+
+  <!-- --------------------------------------------------------- shared -->
   <section>
-    <h2>Jobs</h2>
+    <h2>Jobs <span class="hint muted">every ingestion and reconciliation run, newest first</span></h2>
     <div id="jobs"><div class="empty">loading…</div></div>
   </section>
 
@@ -140,12 +227,13 @@
 // every tick — the server is the only source of truth, and a client-side cache
 // of a watermark is exactly the stale number DESIGN §18.4 refuses.
 const state = {
+  caps: null,
   pipelines: [],
   jobs: [],
-  statuses: {},     // pipeline id -> last status payload or error
+  statuses: {},   // pipeline id -> last status payload, or {error}
   openJob: null,
   logSeq: 0,
-  paused: false,
+  tab: "ingestion",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -178,42 +266,66 @@ function statePill(job) {
 
 // Exit codes 21 and 22 are different alerts, and this is the last place they
 // could be flattened into "failed". DESIGN §17.9 is explicit about it.
+const VERDICT_CLASS = {
+  clean: "exited", mismatch: "warn", incomparable: "bad",
+  running: "running", failed: "bad", killed: "bad", unknown: "warn",
+};
 function reconPill(recon) {
   if (!recon) return "";
-  const cls = { clean: "exited", mismatch: "warn", incomparable: "bad", running: "running" };
-  return `<span class="pill ${cls[recon.verdict] || "bad"}">${esc(recon.verdict)}</span>`;
+  return `<span class="pill ${VERDICT_CLASS[recon.verdict] || "bad"}">${esc(recon.verdict)}</span>`;
 }
+
+// ------------------------------------------------------------- ingestion
 
 function renderPipelines() {
   const host = $("pipelines");
   if (!state.pipelines.length) {
     host.innerHTML = `<div class="empty">No pipelines registered.
-      Add one with <span class="mono">POST /api/pipelines</span>.</div>`;
+      Add one with <span class="mono">POST /api/pipelines</span>, or
+      <span class="mono">lightbytes pipelines</span> to list them.</div>`;
     return;
   }
   const rows = state.pipelines.map((p) => {
     const s = state.statuses[p.id];
     let health = `<span class="muted">…</span>`;
     let detail = "";
-    if (s?.error) {
+    if (p.config_error) {
+      health = `<span class="pill bad">config</span>`;
+      detail = `<span class="muted mono">${esc(p.config_error)}</span>`;
+    } else if (s?.error) {
       health = `<span class="pill bad">unreachable</span>`;
       detail = `<span class="muted mono">${esc(s.error)}</span>`;
     } else if (s) {
       const bad = s.invalidation_reason || !s.sink_reachable;
       health = `<span class="pill ${bad ? "bad" : "exited"}">${esc(s.capture_state || "ok")}</span>`;
-      detail = `<span class="mono muted">lag ${esc(s.lag_human)} · watermark ${esc(s.sink_watermark)}`
-             + (s.invalidation_reason ? ` · <span style="color:var(--bad)">${esc(s.invalidation_reason)}</span>` : "")
+      // The source's own vocabulary: a Postgres slot pins WAL, a MySQL binlog
+      // expires on the server's schedule. Calling both "slot" would hide the
+      // most important operational difference there is.
+      detail = `<span class="mono muted">lag ${esc(s.lag_human)}`
+             + ` · ${esc(s.capture_label || "capture")} retains ${esc(s.retained_human)}`
+             + ` · watermark ${esc(s.sink_watermark)}`
+             + (s.invalidation_reason
+                 ? ` · <span style="color:var(--bad)">${esc(s.invalidation_reason)}</span>` : "")
              + `</span>`;
     }
-    const busy = state.jobs.some((j) => j.pipeline_id === p.id && j.verb === "run" && j.state === "running");
+    const busy = state.jobs.some(
+      (j) => j.pipeline_id === p.id && j.verb === "run" && j.state === "running");
     return `<tr>
-      <td><strong>${esc(p.name)}</strong><br>${detail}</td>
+      <td>
+        <strong>${esc(p.name)}</strong>
+        <div class="flow"><b>${esc(p.source || "?")}</b> → <b>${esc(p.sink || "?")}</b></div>
+        <div>${detail}</div>
+      </td>
       <td>${health}</td>
       <td class="num">
         <div class="row" style="justify-content:flex-end">
-          <button data-act="run" data-id="${p.id}" ${busy ? "disabled" : ""}>Start</button>
-          <button data-act="snapshot" data-id="${p.id}">Snapshot</button>
-          <button data-act="check" data-id="${p.id}">Check</button>
+          ${busy
+            ? `<button class="act danger" data-stop-pipeline="${p.id}">Stop</button>`
+            : `<button class="act primary" data-act="run" data-id="${p.id}">Start</button>`}
+          <button class="act" data-act="snapshot" data-id="${p.id}">Snapshot</button>
+          <button class="act" data-act="check" data-id="${p.id}">Check</button>
+          <button class="act" data-resync="${p.id}">Resync…</button>
+          <button class="act" data-reconcile="${p.id}">Reconcile…</button>
         </div>
       </td>
     </tr>`;
@@ -223,6 +335,90 @@ function renderPipelines() {
     </tr></thead><tbody>${rows.join("")}</tbody></table>`;
 }
 
+// --------------------------------------------------------- reconciliation
+
+function renderReconControls() {
+  const modes = state.caps?.recon_modes || ["schema"];
+  const sel = $("recon-mode");
+  if (sel.options.length !== modes.length) {
+    sel.innerHTML = modes.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+  }
+  const pick = $("recon-pipeline");
+  const chosen = pick.value;
+  pick.innerHTML = state.pipelines.map((p) =>
+    `<option value="${p.id}">${esc(p.name)} — ${esc(p.source)} ↔ ${esc(p.sink)}</option>`).join("");
+  if (chosen) pick.value = chosen;
+
+  const byUri = $("recon-scope").value === "uris";
+  $("wrap-pipeline").classList.toggle("hidden", byUri);
+  $("wrap-left").classList.toggle("hidden", !byUri);
+  $("wrap-right").classList.toggle("hidden", !byUri);
+
+  if (state.caps) {
+    // Said out loud, because otherwise the absence of Parquet looks like a bug
+    // rather than a static binary that cannot dlopen anything.
+    $("recon-endpoints").textContent = `endpoints: ${state.caps.recon_endpoints.join(", ")}`;
+    $("caps").textContent = state.caps.duckdb ? "" : "csv/tsv only";
+    $("caps").title = state.caps.duckdb_note || "";
+  }
+}
+
+// Renders whatever `recon --json` produced. The shape varies by mode, and this
+// deliberately does not pretend to know all of them: recognised keys become a
+// table, and anything else is shown as formatted JSON rather than dropped. A
+// panel that silently omits a finding is worse than one that shows it raw.
+function renderReconReport(report) {
+  if (!report) return `<div class="empty">No report was captured.</div>`;
+  const findings = report.findings || report.schema?.findings;
+  let out = "";
+
+  if (Array.isArray(findings) && findings.length) {
+    const sev = { blocker: "bad", warning: "warn", note: "exited", info: "exited" };
+    out += `<table><thead><tr><th>Severity</th><th>Column</th><th>Finding</th></tr></thead><tbody>`
+        + findings.map((f) => `<tr>
+             <td><span class="pill ${sev[f.severity] || "warn"}">${esc(f.severity)}</span></td>
+             <td class="mono">${esc(f.column || f.name || "—")}</td>
+             <td>${esc(f.message || f.detail || f.title || "")}</td>
+           </tr>`).join("")
+        + `</tbody></table>`;
+  }
+
+  const counts = ["only_left", "only_right", "differing", "matching", "compared", "rows"]
+    .filter((k) => report[k] !== undefined)
+    .map((k) => `<span class="chip">${esc(k.replace(/_/g, " "))}: ${esc(report[k])}</span>`);
+  if (counts.length) out += `<div class="body row">${counts.join("")}</div>`;
+
+  if (!out) {
+    out = `<pre class="log">${esc(JSON.stringify(report, null, 2))}</pre>`;
+  }
+  return out;
+}
+
+function renderReconResults() {
+  const host = $("recon-results");
+  const runs = state.jobs.filter((j) => j.verb === "recon" || j.verb === "inspect");
+  if (!runs.length) {
+    host.innerHTML = `<div class="empty">No comparison has run yet.</div>`;
+    return;
+  }
+  host.innerHTML = runs.slice(0, 10).map((j) => {
+    const r = j.recon;
+    return `<div style="border-bottom:1px solid var(--line)">
+      <div class="body row">
+        <span class="mono">#${j.id}</span>
+        <span class="chip">${esc(r?.mode || j.verb)}</span>
+        ${r?.table ? `<span class="chip">${esc(r.table)}</span>` : ""}
+        ${reconPill(r)} ${statePill(j)}
+        <span class="spacer" style="flex:1"></span>
+        <button class="act" data-act="log" data-job="${j.id}">Output</button>
+      </div>
+      ${j.id === state.openReport ? renderReconReport(r?.findings) : ""}
+    </div>`;
+  }).join("");
+}
+
+// ------------------------------------------------------------------ jobs
+
 function renderJobs() {
   const host = $("jobs");
   if (!state.jobs.length) {
@@ -230,33 +426,35 @@ function renderJobs() {
     return;
   }
   const name = (id) => state.pipelines.find((p) => p.id === id)?.name || id;
+  // Ingestion and reconciliation runs are the same kind of thing to the
+  // supervisor, and showing them in one history is what makes "the pipeline was
+  // still catching up when that comparison ran" visible at all.
+  const KIND = { run: "ingest", snapshot: "ingest", resync: "ingest", check: "ingest",
+                 recon: "recon", inspect: "recon" };
   const rows = state.jobs.slice(0, 40).map((j) => `<tr>
       <td class="mono">#${j.id}</td>
+      <td><span class="chip">${esc(KIND[j.verb] || j.verb)}</span></td>
       <td>${esc(name(j.pipeline_id))}</td>
-      <td class="mono">${esc(j.verb)}</td>
+      <td class="mono">${esc(j.verb)}${j.recon?.mode ? " " + esc(j.recon.mode) : ""}</td>
       <td>${statePill(j)} ${reconPill(j.recon)}</td>
       <td class="num mono muted">${j.pid ? "pid " + j.pid : ""}</td>
       <td class="num"><div class="row" style="justify-content:flex-end">
-        <button data-act="log" data-job="${j.id}">Output</button>
+        <button class="act" data-act="log" data-job="${j.id}">Output</button>
         ${j.state === "running"
-          ? `<button class="danger" data-act="stop" data-job="${j.id}">Stop</button>` : ""}
+          ? `<button class="act danger" data-act="stop" data-job="${j.id}">Stop</button>` : ""}
       </div></td>
     </tr>`);
   host.innerHTML = `<table><thead><tr>
-      <th>Job</th><th>Pipeline</th><th>Verb</th><th>Result</th><th class="num"></th><th class="num"></th>
+      <th>Job</th><th>Kind</th><th>Pipeline</th><th>Verb</th><th>Result</th>
+      <th class="num"></th><th class="num"></th>
     </tr></thead><tbody>${rows.join("")}</tbody></table>`;
 }
 
-function renderReconPicker() {
-  const sel = $("recon-pipeline");
-  const chosen = sel.value;
-  sel.innerHTML = state.pipelines.map((p) =>
-    `<option value="${p.id}">${esc(p.name)}</option>`).join("");
-  if (chosen) sel.value = chosen;
-}
+// ----------------------------------------------------------------- cycle
 
 async function refresh() {
   try {
+    if (!state.caps) state.caps = await api("/api/capabilities");
     const [pipes, jobs] = await Promise.all([api("/api/pipelines"), api("/api/jobs?limit=40")]);
     state.pipelines = pipes.pipelines || [];
     state.jobs = jobs.jobs || [];
@@ -267,11 +465,13 @@ async function refresh() {
   }
   renderPipelines();
   renderJobs();
-  renderReconPicker();
+  renderReconControls();
+  renderReconResults();
 
   // Status is a live query against the source and the sink, so it is fetched
   // separately and allowed to fail on its own without blanking the page.
   for (const p of state.pipelines) {
+    if (p.config_error) continue;
     api(`/api/pipelines/${p.id}/status`)
       .then((s) => { state.statuses[p.id] = s; })
       .catch((e) => { state.statuses[p.id] = { error: e.message }; })
@@ -292,19 +492,21 @@ async function pollLog() {
         l.stream === "err" ? `<span class="err">${esc(l.line)}</span>\n` : `${esc(l.line)}\n`
       ).join(""));
       state.logSeq = res.next;
-      // Only follow the tail if the reader was already at it — scrolling back
-      // to read an error must not be undone a second later.
+      // Only follow the tail if the reader was already at it — scrolling back to
+      // read an error must not be undone a second later.
       if (atBottom) pre.scrollTop = pre.scrollHeight;
     }
-  } catch (e) { /* the job may have been deleted; the list will show it */ }
+  } catch (e) { /* the job may be gone; the list will show that */ }
 }
 
 function openLog(jobId) {
   state.openJob = jobId;
+  state.openReport = jobId;
   state.logSeq = 0;
   $("log").textContent = "";
   $("log-title").textContent = `job #${jobId}`;
   $("log-section").hidden = false;
+  renderReconResults();
   pollLog();
 }
 
@@ -316,30 +518,97 @@ async function startJob(pipelineId, verb, args) {
     });
     openLog(job.id);
     await refresh();
+    return job;
   } catch (e) {
     banner(e.message);
+    return null;
   }
 }
 
+function reconArgs() {
+  const args = {
+    mode: $("recon-mode").value,
+    table: $("recon-table").value.trim(),
+    right_table: $("recon-right-table").value.trim(),
+    where: $("recon-where").value.trim(),
+    explain: $("opt-explain").checked,
+    keyless: $("opt-keyless").checked,
+    show_all_columns: $("opt-all").checked,
+    emit_repair_sql: $("opt-repair").checked,
+  };
+  if ($("recon-scope").value === "uris") {
+    args.left = $("recon-left").value.trim();
+    args.right = $("recon-right").value.trim();
+  }
+  return args;
+}
+
+function reconPipelineId() {
+  // With two URIs given, recon needs no config at all — but a job still belongs
+  // to a pipeline row, so an existing one carries it.
+  return Number($("recon-pipeline").value || state.pipelines[0]?.id || 0);
+}
+
+// ---------------------------------------------------------------- events
+
+function showTab(which) {
+  state.tab = which;
+  $("view-ingestion").classList.toggle("hidden", which !== "ingestion");
+  $("view-recon").classList.toggle("hidden", which !== "recon");
+  $("tab-ingestion").setAttribute("aria-selected", String(which === "ingestion"));
+  $("tab-recon").setAttribute("aria-selected", String(which === "recon"));
+}
+
+$("tab-ingestion").addEventListener("click", () => showTab("ingestion"));
+$("tab-recon").addEventListener("click", () => showTab("recon"));
+$("recon-scope").addEventListener("change", renderReconControls);
+
+$("recon-go").addEventListener("click", async () => {
+  const id = reconPipelineId();
+  if (!id) return banner("Register a pipeline first — a job belongs to one.");
+  showTab("recon");
+  await startJob(id, "recon", reconArgs());
+});
+
+$("recon-inspect").addEventListener("click", async () => {
+  const id = reconPipelineId();
+  if (!id) return banner("Register a pipeline first — a job belongs to one.");
+  showTab("recon");
+  await startJob(id, "inspect", { table: $("recon-table").value.trim() });
+});
+
 document.addEventListener("click", async (ev) => {
-  const btn = ev.target.closest("button[data-act]");
+  const btn = ev.target.closest("button");
   if (!btn) return;
-  const act = btn.dataset.act;
-  if (act === "log") return openLog(Number(btn.dataset.job));
-  if (act === "stop") {
+
+  if (btn.dataset.job && btn.dataset.act === "log") return openLog(Number(btn.dataset.job));
+  if (btn.dataset.job && btn.dataset.act === "stop") {
     try { await api(`/api/jobs/${btn.dataset.job}/stop`, { method: "POST", body: "{}" }); }
     catch (e) { banner(e.message); }
     return refresh();
   }
-  return startJob(Number(btn.dataset.id), act);
-});
-
-$("recon-go").addEventListener("click", async () => {
-  const pipeline = $("recon-pipeline").value;
-  if (!pipeline) return banner("Register a pipeline first.");
-  const table = $("recon-table").value.trim();
-  $("recon-note").textContent = "";
-  await startJob(Number(pipeline), "recon", { mode: $("recon-mode").value, table });
+  if (btn.dataset.stopPipeline) {
+    const live = state.jobs.find((j) => j.pipeline_id === Number(btn.dataset.stopPipeline)
+                                     && j.verb === "run" && j.state === "running");
+    if (!live) return refresh();
+    try { await api(`/api/jobs/${live.id}/stop`, { method: "POST", body: "{}" }); }
+    catch (e) { banner(e.message); }
+    return refresh();
+  }
+  if (btn.dataset.resync) {
+    const table = prompt("Resync which table? (schema.name)");
+    if (!table) return;
+    return void startJob(Number(btn.dataset.resync), "resync", { table: table.trim() });
+  }
+  if (btn.dataset.reconcile) {
+    $("recon-pipeline").value = btn.dataset.reconcile;
+    $("recon-scope").value = "pipeline";
+    renderReconControls();
+    return showTab("recon");
+  }
+  if (btn.dataset.act && btn.dataset.id) {
+    return void startJob(Number(btn.dataset.id), btn.dataset.act);
+  }
 });
 
 refresh();

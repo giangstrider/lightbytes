@@ -162,14 +162,19 @@ Each of these has been run and observed passing, not merely written.
     argument rather than evidence.
 
 12. **The dashboard's render path is exercised; its appearance is not.**
+    It now has two sections — ingestion and reconciliation — as peers, sharing one
+    job history, with the recon panel able to name two arbitrary endpoint URIs and
+    the ingestion rows showing `source → sink` read from each config.
     `tools/check_dashboard.js` runs the page's own script under node against the
     payloads the rig's live `serve` just produced — so every pipeline and job the
     API returned must actually appear, the chained live-status fetch must reach
     the row, a signalled job must render as a signal rather than an exit code, and
     a recon verdict must survive as itself rather than collapsing into "failed".
-    Verified non-vacuous: dropping the pipeline name from the row leaves valid JS
-    and a page that superficially works, and the check fails it by name. Skipped,
-    not passed, where node is absent — which includes CI.
+    Verified non-vacuous twice: dropping the pipeline name from the row leaves
+    valid JS and a page that superficially works, and the check names it; so does
+    hardcoding the recon mode list instead of reading `/api/capabilities`, which
+    is the exact drift that endpoint exists to prevent. Skipped, not passed, where
+    node is absent — which includes CI.
 
     What is still unverified is everything a browser would show: layout, CSS, dark
     mode, whether a button is reachable, and whether clicking it does what its

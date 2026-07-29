@@ -135,7 +135,9 @@ int run_serve(const ServeOptions& opts, const std::atomic<bool>& stop) {
     // supervisor stays a supervisor.
     if (auto recent = store->jobs(JobQuery{std::nullopt, std::nullopt, 50}); recent) {
       for (const auto& job : *recent) {
-        if (job.verb == "recon" && job.state != JobState::running) harvest_recon(*store, job);
+        if ((job.verb == "recon" || job.verb == "inspect") && job.state != JobState::running) {
+          harvest_recon(*store, job);
+        }
       }
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(200));

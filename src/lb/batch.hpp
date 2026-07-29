@@ -8,7 +8,8 @@
 #include <vector>
 
 #include "lb/lsn.hpp"
-#include "lb/pgoutput/parser.hpp"
+#include "lb/position.hpp"
+#include "lb/cell.hpp"
 #include "lb/relation.hpp"
 
 namespace lb {
@@ -47,7 +48,7 @@ class ColumnBatch {
   // for deletes it is the old (key or full) image. Returns false if the batch
   // is already sealed.
   bool append(Op op, Lsn commit_lsn, std::int64_t commit_ts_us, std::uint32_t txn_seq,
-              const std::vector<pgoutput::Cell>& cells);
+              const std::vector<Cell>& cells);
 
   bool should_seal(const SealPolicy& policy,
                    std::chrono::steady_clock::time_point now) const;
@@ -56,6 +57,15 @@ class ColumnBatch {
   // buffered with a placeholder, then stamped when Stream Commit says where
   // the transaction landed.
   void stamp_transaction(Lsn commit_lsn, std::int64_t commit_ts_us);
+
+  // The position this batch's transaction committed at, in the source's own space.
+  //
+  // Carried on the batch because the sink records progress and only the source knows
+  // what a position means: a MySQL position is an ordinal plus a GTID set, and the
+  // sink cannot reconstruct the set from row ordinals. Unset means "a Postgres LSN,
+  // take it from last_lsn()", which keeps the Pg->Pg path untouched.
+  void set_commit_position(Position position) { commit_position_ = std::move(position); }
+  const Position& commit_position() const { return commit_position_; }
 
   void seal() { sealed_ = true; }
   bool sealed() const { return sealed_; }
@@ -109,6 +119,7 @@ class ColumnBatch {
   std::vector<std::uint32_t> txn_seqs_;
   std::vector<Column> columns_;
   std::vector<char> arena_;
+  Position commit_position_;
 };
 
 using BatchPtr = std::shared_ptr<const ColumnBatch>;

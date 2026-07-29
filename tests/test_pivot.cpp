@@ -12,16 +12,16 @@ using lb::Op;
 
 lb::pgoutput::RelationMsg users_relation(std::uint32_t epoch_marker = 0) {
   lb::pgoutput::RelationMsg r;
-  r.rel_oid = 16384;
+  r.rel_id = 16384;
   r.ns = "public";
   r.name = "users";
   r.replident = 'd';
-  r.columns.push_back({.name = "id", .type_oid = 20, .typmod = -1, .is_key = true});
-  r.columns.push_back({.name = "email", .type_oid = 25, .typmod = -1, .is_key = false});
-  r.columns.push_back({.name = "payload", .type_oid = 25, .typmod = -1, .is_key = false});
+  r.columns.push_back({.name = "id", .source_type_id = 20, .source_type_mod = -1, .is_key = true});
+  r.columns.push_back({.name = "email", .source_type_id = 25, .source_type_mod = -1, .is_key = false});
+  r.columns.push_back({.name = "payload", .source_type_id = 25, .source_type_mod = -1, .is_key = false});
   if (epoch_marker > 0) {
     r.columns.push_back(
-        {.name = "added_col", .type_oid = 25, .typmod = -1, .is_key = false});
+        {.name = "added_col", .source_type_id = 25, .source_type_mod = -1, .is_key = false});
   }
   return r;
 }

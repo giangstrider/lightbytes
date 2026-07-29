@@ -90,16 +90,21 @@ LB_TEST(parse_relation) {
   const auto* r = std::get_if<lb::pgoutput::RelationMsg>(&*msg);
   LB_CHECK(r != nullptr);
   if (r) {
-    LB_CHECK(r->rel_oid == 16384u);
+    LB_CHECK(r->rel_id == 16384u);
     LB_CHECK(r->ns == "public");
     LB_CHECK(r->name == "users");
     LB_CHECK(r->replident == 'd');
     LB_CHECK(r->columns.size() == 3);
     LB_CHECK(r->columns[0].name == "id");
     LB_CHECK(r->columns[0].is_key);
-    LB_CHECK(r->columns[0].type_oid == 20u);
+    LB_CHECK(r->columns[0].source_type_id == 20u);
     LB_CHECK(!r->columns[1].is_key);
     LB_CHECK(r->columns[1].name == "email");
+    // The decoder classifies as it parses, so a sink with no Postgres to ask
+    // still gets a type. int8 -> int64, text -> string.
+    LB_CHECK(r->columns[0].logical.kind == lb::LogicalKind::int64);
+    LB_CHECK(r->columns[1].logical.kind == lb::LogicalKind::string);
+    LB_CHECK(r->source == lb::SourceKind::postgres);
   }
 }
 

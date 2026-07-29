@@ -1,5 +1,9 @@
 #include "lb/config.hpp"
 
+#include <cstdlib>
+
+#include "lb/net/tls.hpp"
+
 #include <cctype>
 #include <charconv>
 
@@ -40,10 +44,48 @@ std::expected<Config, Error> Config::load(const std::string& path) {
   }
   Config cfg;
 
+  if (const auto* pipe = root.get_as<toml::table>("pipeline")) {
+    cfg.pipeline.name = get_string(*pipe, "name");
+  }
+
   if (const auto* src = root.at_path("source.postgres").as_table()) {
+    cfg.source_kind = SourceKind::postgres;
     cfg.source.dsn = get_string(*src, "dsn");
     cfg.source.publication = get_string(*src, "publication");
     cfg.source.slot = get_string(*src, "slot");
+  }
+
+  if (const auto* my = root.at_path("source.mysql").as_table()) {
+    cfg.source_kind = SourceKind::mysql;
+    SourceMysql m;
+    if (auto v = get_string(*my, "host"); !v.empty()) m.host = v;
+    if (const auto* port = my->get_as<std::int64_t>("port")) {
+      m.port = static_cast<std::uint16_t>(**port);
+    }
+    m.user = get_string(*my, "user");
+    m.password = get_string(*my, "password");
+    if (m.password.empty()) {
+      if (const char* v = std::getenv("LB_MYSQL_PASSWORD")) m.password = v;
+    }
+    m.database = get_string(*my, "database");
+    if (const auto* sid = my->get_as<std::int64_t>("server_id")) {
+      m.server_id = static_cast<std::uint32_t>(**sid);
+    }
+    if (auto v = get_string(*my, "tls"); !v.empty()) m.tls = v;
+    m.tls_ca_file = get_string(*my, "tls_ca_file");
+    cfg.source_mysql = std::move(m);
+  }
+
+  // Name a source we do not support yet rather than ignoring the table: a config
+  // that silently does nothing is worse than one that refuses to start, and this
+  // also catches a misspelt [source.postgres].
+  for (const char* kind : {"sqlserver", "oracle"}) {
+    if (root.at_path(std::string("source.") + kind).as_table() != nullptr) {
+      return std::unexpected(Error{ErrorClass::config,
+                                   std::string("[source.") + kind +
+                                       "] is not supported yet; this build "
+                                       "replicates from [source.postgres]"});
+    }
   }
 
   if (const auto* pg = root.at_path("sink.postgres").as_table()) {
@@ -61,6 +103,110 @@ std::expected<Config, Error> Config::load(const std::string& path) {
     if (auto v = get_string(*sf, "mode"); !v.empty()) s.mode = v;
     if (auto v = get_string(*sf, "merge_interval"); !v.empty()) s.merge_interval = v;
     cfg.sink_snowflake = std::move(s);
+  }
+
+  if (const auto* s3 = root.at_path("sink.s3").as_table()) {
+    SinkS3 c;
+    c.bucket = get_string(*s3, "bucket");
+    c.prefix = get_string(*s3, "prefix");
+    if (auto v = get_string(*s3, "region"); !v.empty()) c.region = v;
+    c.endpoint = get_string(*s3, "endpoint");
+    if (auto v = get_string(*s3, "addressing"); !v.empty()) c.addressing = v;
+    c.access_key_id = get_string(*s3, "access_key_id");
+    c.secret_access_key = get_string(*s3, "secret_access_key");
+    c.session_token = get_string(*s3, "session_token");
+    // Credentials belong in the environment more often than in a file that gets
+    // committed by accident.
+    if (c.access_key_id.empty()) {
+      if (const char* v = std::getenv("AWS_ACCESS_KEY_ID")) c.access_key_id = v;
+    }
+    if (c.secret_access_key.empty()) {
+      if (const char* v = std::getenv("AWS_SECRET_ACCESS_KEY")) c.secret_access_key = v;
+    }
+    if (c.session_token.empty()) {
+      if (const char* v = std::getenv("AWS_SESSION_TOKEN")) c.session_token = v;
+    }
+    cfg.sink_s3 = std::move(c);
+  }
+
+  if (const auto* ch = root.at_path("sink.clickhouse").as_table()) {
+    SinkClickHouse c;
+    if (auto v = get_string(*ch, "url"); !v.empty()) c.url = v;
+    if (auto v = get_string(*ch, "database"); !v.empty()) c.database = v;
+    if (auto v = get_string(*ch, "user"); !v.empty()) c.user = v;
+    c.password = get_string(*ch, "password");
+    if (c.password.empty()) {
+      if (const char* v = std::getenv("LB_CLICKHOUSE_PASSWORD")) c.password = v;
+    }
+    cfg.sink_clickhouse = std::move(c);
+  }
+
+  if (const auto* bq = root.at_path("sink.bigquery").as_table()) {
+    SinkBigQuery b;
+    b.project = get_string(*bq, "project");
+    if (auto v = get_string(*bq, "dataset"); !v.empty()) b.dataset = v;
+    b.credentials_file = get_string(*bq, "credentials_file");
+    if (b.credentials_file.empty()) {
+      if (const char* v = std::getenv("GOOGLE_APPLICATION_CREDENTIALS")) b.credentials_file = v;
+    }
+    b.staging_bucket = get_string(*bq, "staging_bucket");
+    if (auto v = get_string(*bq, "staging_prefix"); !v.empty()) b.staging_prefix = v;
+    b.hmac_access_key = get_string(*bq, "hmac_access_key");
+    if (b.hmac_access_key.empty()) {
+      if (const char* v = std::getenv("LB_GCS_ACCESS_KEY")) b.hmac_access_key = v;
+    }
+    b.hmac_secret_key = get_string(*bq, "hmac_secret_key");
+    if (b.hmac_secret_key.empty()) {
+      if (const char* v = std::getenv("LB_GCS_SECRET_KEY")) b.hmac_secret_key = v;
+    }
+    cfg.sink_bigquery = std::move(b);
+  }
+
+  if (const auto* db = root.at_path("sink.databricks").as_table()) {
+    SinkDatabricks d;
+    d.workspace_url = get_string(*db, "workspace_url");
+    d.warehouse_id = get_string(*db, "warehouse_id");
+    if (auto v = get_string(*db, "catalog"); !v.empty()) d.catalog = v;
+    if (auto v = get_string(*db, "schema"); !v.empty()) d.schema_name = v;
+    d.token = get_string(*db, "token");
+    if (d.token.empty()) {
+      if (const char* v = std::getenv("LB_DATABRICKS_TOKEN")) d.token = v;
+    }
+    d.volume_path = get_string(*db, "volume_path");
+    cfg.sink_databricks = std::move(d);
+  }
+
+  if (const auto* ib = root.at_path("sink.iceberg").as_table()) {
+    SinkIceberg i;
+    i.bucket = get_string(*ib, "bucket");
+    if (auto v = get_string(*ib, "prefix"); !v.empty()) i.prefix = v;
+    if (auto v = get_string(*ib, "region"); !v.empty()) i.region = v;
+    i.endpoint = get_string(*ib, "endpoint");
+    if (auto v = get_string(*ib, "addressing"); !v.empty()) i.addressing = v;
+    i.access_key_id = get_string(*ib, "access_key_id");
+    if (i.access_key_id.empty()) {
+      if (const char* v = std::getenv("AWS_ACCESS_KEY_ID")) i.access_key_id = v;
+    }
+    i.secret_access_key = get_string(*ib, "secret_access_key");
+    if (i.secret_access_key.empty()) {
+      if (const char* v = std::getenv("AWS_SECRET_ACCESS_KEY")) i.secret_access_key = v;
+    }
+    i.session_token = get_string(*ib, "session_token");
+    if (i.session_token.empty()) {
+      if (const char* v = std::getenv("AWS_SESSION_TOKEN")) i.session_token = v;
+    }
+    if (auto v = get_string(*ib, "catalog"); !v.empty()) i.catalog = v;
+    if (auto v = get_string(*ib, "namespace"); !v.empty()) i.namespace_ = v;
+    i.table = get_string(*ib, "table");
+    i.rest_uri = get_string(*ib, "rest_uri");
+    i.rest_token = get_string(*ib, "rest_token");
+    if (i.rest_token.empty()) {
+      if (const char* v = std::getenv("LB_ICEBERG_REST_TOKEN")) i.rest_token = v;
+    }
+    i.warehouse = get_string(*ib, "warehouse");
+    i.table_uuid = get_string(*ib, "table_uuid");
+    if (auto v = get_string(*ib, "delete_mode"); !v.empty()) i.delete_mode = v;
+    cfg.sink_iceberg = std::move(i);
   }
 
   if (const auto* tables = root.get_as<toml::table>("tables")) {
@@ -97,15 +243,134 @@ std::expected<void, Error> Config::validate() const {
   const auto fail = [](std::string msg) {
     return std::unexpected(Error{ErrorClass::config, std::move(msg)});
   };
-  if (source.dsn.empty()) return fail("source.postgres.dsn is required");
-  if (source.publication.empty()) return fail("source.postgres.publication is required");
-  if (source.slot.empty()) return fail("source.postgres.slot is required");
-  if (!is_valid_slot_name(source.slot)) {
-    return fail("source.postgres.slot '" + source.slot +
+  switch (source_kind) {
+    case SourceKind::mysql:
+      if (source_mysql.user.empty()) return fail("source.mysql.user is required");
+      if (source_mysql.server_id == 0) {
+        return fail("source.mysql.server_id is required and must be unique among everything "
+                    "replicating from this server");
+      }
+      if (!net::parse_tls_mode(source_mysql.tls)) {
+        return fail("source.mysql.tls must be disabled, preferred, required, verify-ca or "
+                    "verify-full, got '" + source_mysql.tls + "'");
+      }
+      if (pipeline.name.empty()) {
+        // No slot to borrow an identity from.
+        return fail("pipeline.name is required for a MySQL source: there is no replication "
+                    "slot whose name can be used as the pipeline identity");
+      }
+      if (tables.include.empty()) {
+        // A publication constrains a Postgres source, so "no include list" safely means
+        // "whatever the publication holds". The binlog has no such constraint: it carries
+        // every schema on the server, so an empty list would mean replicating `mysql`,
+        // `sys` and `performance_schema` — which is not a thing anyone asked for, and
+        // which fails on their types rather than merely wasting work.
+        return fail("tables.include is required for a MySQL source: the binlog is "
+                    "server-wide, so there is no publication to constrain it and an empty "
+                    "list would mean every schema on the server, including `mysql`");
+      }
+      break;
+    case SourceKind::postgres:
+      if (source.dsn.empty()) return fail("source.postgres.dsn is required");
+      if (source.publication.empty()) return fail("source.postgres.publication is required");
+      if (source.slot.empty()) return fail("source.postgres.slot is required");
+      if (!is_valid_slot_name(source.slot)) {
+        return fail("source.postgres.slot '" + source.slot +
+                    "' is invalid: lowercase letters, digits, underscore, max 63 chars");
+      }
+      break;
+  }
+  // The pipeline name becomes a metadata key and a heartbeat id, so it obeys the
+  // same syntax rule as a slot name.
+  if (!pipeline.name.empty() && !is_valid_slot_name(pipeline.name)) {
+    return fail("pipeline.name '" + pipeline.name +
                 "' is invalid: lowercase letters, digits, underscore, max 63 chars");
   }
-  if (!sink_postgres && !sink_snowflake) {
-    return fail("at least one sink ([sink.postgres] or [sink.snowflake]) is required");
+  if (!sink_postgres && !sink_snowflake && !sink_s3 && !sink_clickhouse && !sink_bigquery &&
+      !sink_databricks && !sink_iceberg) {
+    return fail("at least one sink ([sink.postgres], [sink.s3], [sink.clickhouse], "
+                "[sink.bigquery], [sink.databricks] or [sink.snowflake]) is required");
+  }
+  // More than one is refused rather than resolved by precedence. `make_sink` picks the first
+  // it finds, so two configured sinks would mean one of them is silently ignored — and the
+  // operator would see a pipeline that appears to work while writing nowhere they looked.
+  {
+    const int configured = static_cast<int>(sink_postgres.has_value()) +
+                           static_cast<int>(sink_s3.has_value()) +
+                           static_cast<int>(sink_clickhouse.has_value()) +
+                           static_cast<int>(sink_bigquery.has_value()) +
+                           static_cast<int>(sink_databricks.has_value()) +
+                           static_cast<int>(sink_iceberg.has_value()) +
+                           static_cast<int>(sink_snowflake.has_value());
+    if (configured > 1) {
+      return fail("more than one sink is configured; exactly one is applied and the others "
+                  "would be silently ignored. Remove all but one [sink.*] table");
+    }
+  }
+  if (sink_bigquery) {
+    if (sink_bigquery->project.empty()) return fail("sink.bigquery.project is required");
+    if (sink_bigquery->dataset.empty()) return fail("sink.bigquery.dataset is required");
+    if (sink_bigquery->staging_bucket.empty()) {
+      return fail("sink.bigquery.staging_bucket is required: a load job reads from GCS");
+    }
+    if (sink_bigquery->credentials_file.empty()) {
+      return fail("sink.bigquery.credentials_file is required (or set "
+                  "GOOGLE_APPLICATION_CREDENTIALS)");
+    }
+  }
+  if (sink_iceberg) {
+    if (sink_iceberg->bucket.empty()) return fail("sink.iceberg.bucket is required");
+    if (sink_iceberg->table.empty()) return fail("sink.iceberg.table is required");
+    if (sink_iceberg->catalog != "filesystem" && sink_iceberg->catalog != "rest") {
+      return fail("sink.iceberg.catalog must be 'filesystem' or 'rest', got '" +
+                  sink_iceberg->catalog + "'");
+    }
+    if (sink_iceberg->catalog == "rest" && sink_iceberg->rest_uri.empty()) {
+      return fail("sink.iceberg.rest_uri is required when catalog = \"rest\"");
+    }
+    const auto mode = iceberg_delete_mode_support(sink_iceberg->delete_mode);
+    if (!mode.known) {
+      return fail("sink.iceberg.delete_mode must be 'equality', 'position' or 'copy-on-write', "
+                  "got '" + sink_iceberg->delete_mode + "'");
+    }
+    if (!mode.implemented) {
+      // Refused by name rather than silently falling back to equality deletes. A fallback would
+      // leave an operator believing their table is portable when it is not, which is the whole
+      // reason this option exists.
+      return fail("sink.iceberg.delete_mode = \"" + sink_iceberg->delete_mode +
+                  "\" is not implemented yet. " + mode.note);
+    }
+  }
+  if (sink_databricks) {
+    if (sink_databricks->workspace_url.empty()) {
+      return fail("sink.databricks.workspace_url is required");
+    }
+    if (sink_databricks->warehouse_id.empty()) {
+      return fail("sink.databricks.warehouse_id is required: the statement API has no "
+                  "default warehouse");
+    }
+    if (sink_databricks->volume_path.empty()) {
+      return fail("sink.databricks.volume_path is required: COPY INTO reads a staged file");
+    }
+    if (sink_databricks->token.empty()) {
+      return fail("sink.databricks.token is required (or set LB_DATABRICKS_TOKEN)");
+    }
+  }
+  if (sink_clickhouse) {
+    if (sink_clickhouse->url.empty()) return fail("sink.clickhouse.url is required");
+    if (sink_clickhouse->database.empty()) return fail("sink.clickhouse.database is required");
+  }
+  if (sink_s3) {
+    if (sink_s3->bucket.empty()) return fail("sink.s3.bucket is required");
+    if (sink_s3->addressing != "auto" && sink_s3->addressing != "path" &&
+        sink_s3->addressing != "virtual") {
+      return fail("sink.s3.addressing must be 'auto', 'path' or 'virtual', got '" +
+                  sink_s3->addressing + "'");
+    }
+    if (sink_s3->access_key_id.empty() || sink_s3->secret_access_key.empty()) {
+      return fail("sink.s3 needs access_key_id and secret_access_key, either in the config "
+                  "or as AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY");
+    }
   }
   if (sink_postgres && sink_postgres->dsn.empty()) return fail("sink.postgres.dsn is required");
   if (sink_snowflake) {
@@ -188,6 +453,43 @@ bool is_valid_slot_name(const std::string& name) {
     }
   }
   return true;
+}
+
+DeleteModeSupport iceberg_delete_mode_support(const std::string& mode) {
+  if (mode == "equality") {
+    return {.known = true,
+            .implemented = true,
+            .note = "Cheapest to write and the only mode sustainable at a high change rate, "
+                    "because it needs no read of the table. Readers anti-join on key, which "
+                    "costs more as delete files accumulate — and pyiceberg cannot read these at "
+                    "all (apache/iceberg#6568), so confirm your query engine supports them."};
+  }
+  if (mode == "position") {
+    return {.known = true,
+            .implemented = true,
+            .note = "Far cheaper and more portable to READ than equality deletes — every engine "
+                    "that reads Iceberg v2 handles position deletes, including pyiceberg, which "
+                    "cannot read equality deletes at all. The cost is on the write side: each "
+                    "apply reads the data files that could hold the keys it is retiring, pruned by "
+                    "the per-file key bounds in the manifest. On a table whose updates are spread "
+                    "evenly across many files that is a lot of reading, and `equality` is the mode "
+                    "a very high change rate needs. The mode cannot be changed once a table has "
+                    "delete files; rebuild with `resync --table` instead."};
+  }
+  if (mode == "copy-on-write") {
+    return {.known = true,
+            .implemented = true,
+            .note = "Writes no delete files at all: every data file holding a retired row is read, "
+                    "rewritten without it, and marked DELETED in the new manifest. The result is "
+                    "readable by anything that reads Parquet, with zero read overhead. The cost is "
+                    "write amplification proportional to FILE size rather than to change volume — "
+                    "retiring one row rewrites its whole file — so this is the wrong mode for a "
+                    "steady change stream and the right one for a table read far more often than "
+                    "it is written. `position` is readable by every Iceberg v2 engine and much "
+                    "cheaper to write. The mode cannot be changed once a table has data; rebuild "
+                    "with `resync --table` instead."};
+  }
+  return {.known = false, .implemented = false, .note = {}};
 }
 
 }  // namespace lb

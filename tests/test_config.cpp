@@ -69,7 +69,77 @@ LB_TEST(config_loads_full_example) {
     LB_CHECK(cols->second.size() == 2 && cols->second[0] == "password_hash");
   }
   LB_CHECK(cfg->limits.memory == "4GiB");
-  LB_CHECK(cfg->validate().has_value());
+  // This config deliberately declares two sinks, to prove both parse. That is no longer a
+  // VALID configuration, and the refusal is the point: `make_sink` applies the first sink it
+  // finds, so a second one would be silently ignored and the operator would see a pipeline
+  // that appears to work while writing nowhere they were looking.
+  const auto two_sinks = cfg->validate();
+  LB_CHECK(!two_sinks.has_value());
+  if (!two_sinks) {
+    LB_CHECK(two_sinks.error().message.find("more than one sink") != std::string::npos);
+  }
+}
+
+LB_TEST(config_with_exactly_one_sink_validates) {
+  const auto path = write_temp_config("lb_onesink.toml", R"toml(
+[source.postgres]
+dsn         = "postgres://replicator@prod-db:5432/app"
+publication = "lightbytes_pub"
+slot        = "lightbytes_main"
+
+[sink.postgres]
+dsn = "postgres://loader@warehouse-db:5432/replica"
+)toml");
+  const auto cfg = lb::Config::load(path);
+  LB_CHECK(cfg.has_value());
+  if (cfg) LB_CHECK(cfg->validate().has_value());
+}
+
+LB_TEST(config_parses_the_warehouse_sinks_and_requires_their_staging) {
+  // Both new sinks need somewhere to stage a file: BigQuery's load job reads from GCS and
+  // Databricks' COPY INTO reads a volume path. Neither can be configured without one, because
+  // the failure would otherwise arrive at the first apply rather than at startup.
+  const auto bq = write_temp_config("lb_bq.toml", R"toml(
+[source.postgres]
+dsn         = "postgres://x"
+publication = "p"
+slot        = "s"
+
+[sink.bigquery]
+project          = "acme-prod"
+dataset          = "cdc"
+credentials_file = "/etc/lb/sa.json"
+)toml");
+  const auto bq_cfg = lb::Config::load(bq);
+  LB_CHECK(bq_cfg.has_value());
+  if (bq_cfg) {
+    LB_CHECK(bq_cfg->sink_bigquery.has_value());
+    if (bq_cfg->sink_bigquery) LB_CHECK(bq_cfg->sink_bigquery->project == "acme-prod");
+    const auto ok = bq_cfg->validate();
+    LB_CHECK(!ok.has_value());
+    if (!ok) LB_CHECK(ok.error().message.find("staging_bucket") != std::string::npos);
+  }
+
+  const auto db = write_temp_config("lb_db.toml", R"toml(
+[source.postgres]
+dsn         = "postgres://x"
+publication = "p"
+slot        = "s"
+
+[sink.databricks]
+workspace_url = "https://dbc-1234abcd-5678.cloud.databricks.com"
+warehouse_id  = "abc123"
+token         = "dapiXXXX"
+)toml");
+  const auto db_cfg = lb::Config::load(db);
+  LB_CHECK(db_cfg.has_value());
+  if (db_cfg) {
+    LB_CHECK(db_cfg->sink_databricks.has_value());
+    if (db_cfg->sink_databricks) LB_CHECK(db_cfg->sink_databricks->catalog == "main");
+    const auto ok = db_cfg->validate();
+    LB_CHECK(!ok.has_value());
+    if (!ok) LB_CHECK(ok.error().message.find("volume_path") != std::string::npos);
+  }
 }
 
 LB_TEST(config_missing_dsn_fails_validation) {
@@ -212,4 +282,145 @@ LB_TEST(memory_limit_parses) {
   LB_CHECK(!lb::parse_memory_limit("4GB").has_value());
   LB_CHECK(!lb::parse_memory_limit("lots").has_value());
   LB_CHECK(!lb::parse_memory_limit("").has_value());
+}
+
+LB_TEST(config_pipeline_id_defaults_to_the_slot_name) {
+  // The default is what makes this introducible without a migration: every
+  // deployment that predates [pipeline] keeps resolving to the key its progress
+  // row is already stored under.
+  const auto path = write_temp_config("lb_ident_default.toml", kFullConfig);
+  const auto cfg = lb::Config::load(path);
+  LB_CHECK(cfg.has_value());
+  if (!cfg) return;
+  LB_CHECK(cfg->pipeline.name.empty());
+  LB_CHECK(cfg->pipeline_id() == "lightbytes_main");
+  LB_CHECK(cfg->pipeline_id() == cfg->pg_source().slot);
+  LB_CHECK(cfg->source_kind == lb::SourceKind::postgres);
+}
+
+LB_TEST(config_pipeline_name_overrides_the_identity) {
+  const auto path = write_temp_config("lb_ident_named.toml", R"toml(
+[pipeline]
+name = "orders_prod"
+
+[source.postgres]
+dsn         = "postgres://x@y/z"
+publication = "pub"
+slot        = "lightbytes_main"
+
+[sink.postgres]
+dsn = "postgres://a@b/c"
+)toml");
+  const auto cfg = lb::Config::load(path);
+  LB_CHECK(cfg.has_value());
+  if (!cfg) return;
+  LB_CHECK(cfg->validate().has_value());
+  LB_CHECK(cfg->pipeline_id() == "orders_prod");
+  // The slot is still the slot: the two concepts are now independent.
+  LB_CHECK(cfg->pg_source().slot == "lightbytes_main");
+}
+
+LB_TEST(config_rejects_a_pipeline_name_that_cannot_be_a_key) {
+  const auto path = write_temp_config("lb_ident_bad.toml", R"toml(
+[pipeline]
+name = "Orders Prod!"
+
+[source.postgres]
+dsn         = "postgres://x@y/z"
+publication = "pub"
+slot        = "lightbytes_main"
+
+[sink.postgres]
+dsn = "postgres://a@b/c"
+)toml");
+  const auto cfg = lb::Config::load(path);
+  LB_CHECK(cfg.has_value());
+  if (!cfg) return;
+  const auto ok = cfg->validate();
+  LB_CHECK(!ok.has_value());
+  if (!ok) LB_CHECK(ok.error().cls == lb::ErrorClass::config);
+}
+
+LB_TEST(config_refuses_an_unsupported_source_rather_than_ignoring_it) {
+  // Silently ignoring an unimplemented [source.*] would start a Postgres pipeline the
+  // operator did not ask for — and would also swallow a misspelt [source.postgres].
+  const auto path = write_temp_config("lb_src_mssql.toml", R"toml(
+[source.sqlserver]
+dsn = "sqlserver://sa@127.0.0.1:1433/app"
+
+[sink.postgres]
+dsn = "postgres://a@b/c"
+)toml");
+  const auto cfg = lb::Config::load(path);
+  LB_CHECK(!cfg.has_value());
+  if (!cfg) {
+    LB_CHECK(cfg.error().cls == lb::ErrorClass::config);
+    LB_CHECK(cfg.error().message.find("sqlserver") != std::string::npos);
+  }
+}
+
+LB_TEST(config_loads_a_mysql_source) {
+  const auto path = write_temp_config("lb_src_mysql_ok.toml", R"toml(
+[pipeline]
+name = "orders_mysql"
+
+[source.mysql]
+host      = "db.internal"
+port      = 3307
+user      = "replicator"
+password  = "pw"
+server_id = 4242
+tls       = "verify-full"
+
+[sink.postgres]
+dsn = "postgres://a@b/c"
+
+[tables]
+include = ["app.*"]
+)toml");
+  const auto cfg = lb::Config::load(path);
+  LB_CHECK(cfg.has_value());
+  if (!cfg) return;
+  LB_CHECK(cfg->source_kind == lb::SourceKind::mysql);
+  LB_CHECK(cfg->mysql_source().host == "db.internal");
+  LB_CHECK(cfg->mysql_source().port == 3307);
+  LB_CHECK(cfg->mysql_source().server_id == 4242);
+  LB_CHECK(cfg->validate().has_value());
+  // A MySQL pipeline has no slot to borrow an identity from, so the name is what
+  // keys everything in the destination.
+  LB_CHECK(cfg->pipeline_id() == "orders_mysql");
+}
+
+LB_TEST(config_requires_what_a_mysql_source_cannot_infer) {
+  // A missing server_id makes the server disconnect replicas intermittently, and a
+  // missing pipeline.name leaves nothing to key destination metadata by — neither can
+  // be defaulted, so both are refused up front rather than at run time.
+  const auto no_id = lb::Config::load(write_temp_config("lb_my_noid.toml", R"toml(
+[pipeline]
+name = "p"
+[source.mysql]
+user = "u"
+[sink.postgres]
+dsn = "postgres://a@b/c"
+)toml"));
+  LB_CHECK(no_id.has_value());
+  if (no_id) {
+    const auto ok = no_id->validate();
+    LB_CHECK(!ok.has_value());
+    if (!ok) LB_CHECK(ok.error().message.find("server_id") != std::string::npos);
+  }
+
+  const auto no_name = lb::Config::load(write_temp_config("lb_my_noname.toml", R"toml(
+[source.mysql]
+user = "u"
+server_id = 7
+[sink.postgres]
+dsn = "postgres://a@b/c"
+)toml"));
+  LB_CHECK(no_name.has_value());
+  if (no_name) {
+    const auto ok = no_name->validate();
+    LB_CHECK(!ok.has_value());
+    if (!ok) LB_CHECK(ok.error().message.find("pipeline.name") != std::string::npos);
+  }
 }

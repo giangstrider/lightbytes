@@ -32,6 +32,14 @@ struct CheckResult {
 // derives the process exit code from the first failure.
 std::vector<CheckResult> run_preflights(const Config& cfg, bool offline);
 
+// The sink half, on its own: identical for every source, so a source's own preflights
+// append these rather than reimplementing them.
+void check_sinks(const Config& cfg, std::vector<CheckResult>& out);
+
+// The Iceberg delete-mode choice. Surfaced even with --offline: it is pure config with a
+// permanent consequence, and offline is exactly when a config is being reviewed.
+void check_iceberg_delete_mode(const Config& cfg, std::vector<CheckResult>& out);
+
 int exit_code_for(const std::vector<CheckResult>& results);
 
 // Glob-style table pattern match: '*' matches any run of characters

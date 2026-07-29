@@ -1,5 +1,7 @@
 #include "lb/snapshot.hpp"
 
+#include "lb/sink/postgres.hpp"
+
 #include <libpq-fe.h>
 
 #include <algorithm>
@@ -137,15 +139,15 @@ std::expected<SnapshotStats, Error> run_snapshot(const Config& cfg,
   }
 
   // --- 1. slot with an exported snapshot; this connection then stays idle ---
-  auto slot_conn = pg::ReplicationStream::connect(cfg.source.dsn);
+  auto slot_conn = pg::ReplicationStream::connect(cfg.pg_source().dsn);
   if (!slot_conn) return std::unexpected(slot_conn.error());
 
-  auto slot = slot_conn->ensure_slot(cfg.source.slot);
+  auto slot = slot_conn->ensure_slot(cfg.pg_source().slot);
   if (!slot) return std::unexpected(slot.error());
   if (!slot->created && !opts.resume) {
     return std::unexpected(Error{
         ErrorClass::slot,
-        "slot '" + cfg.source.slot +
+        "slot '" + cfg.pg_source().slot +
             "' already exists, so no consistent snapshot can be exported. "
             "Use --resume to finish an interrupted snapshot, or drop the slot to start over."});
   }
@@ -157,7 +159,7 @@ std::expected<SnapshotStats, Error> run_snapshot(const Config& cfg,
   }
 
   // --- 2. plan partitions from relpages (never COUNT(*)) ---
-  auto planner = pg::Conn::connect(cfg.source.dsn, ErrorClass::source_connectivity);
+  auto planner = pg::Conn::connect(cfg.pg_source().dsn, ErrorClass::source_connectivity);
   if (!planner) return std::unexpected(planner.error());
 
   auto tables = planner->query(
@@ -166,7 +168,7 @@ std::expected<SnapshotStats, Error> run_snapshot(const Config& cfg,
       "JOIN pg_namespace n ON n.nspname = pt.schemaname "
       "JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = pt.tablename "
       "WHERE pt.pubname = $1 ORDER BY 1, 2",
-      {cfg.source.publication});
+      {cfg.pg_source().publication});
   if (!tables) return std::unexpected(tables.error());
 
   SnapshotPlan plan;
@@ -246,7 +248,7 @@ std::expected<SnapshotStats, Error> run_snapshot(const Config& cfg,
     auto stored = ledger->query(
         "SELECT partition_id, schema_name, table_name, start_block, end_block "
         "FROM lightbytes.snapshot_plan WHERE pipeline_id = $1 ORDER BY partition_id",
-        {cfg.source.slot});
+        {cfg.pipeline_id()});
     if (!stored) return std::unexpected(stored.error());
 
     if (stored->rows() > 0) {
@@ -268,7 +270,7 @@ std::expected<SnapshotStats, Error> run_snapshot(const Config& cfg,
                 "INSERT INTO lightbytes.snapshot_plan (pipeline_id, partition_id, "
                 "schema_name, table_name, start_block, end_block) "
                 "VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
-                {cfg.source.slot, p.id(), p.schema, p.table, std::to_string(p.start_block),
+                {cfg.pipeline_id(), p.id(), p.schema, p.table, std::to_string(p.start_block),
                  std::to_string(p.end_block)});
             !r) {
           return std::unexpected(r.error());
@@ -282,7 +284,7 @@ std::expected<SnapshotStats, Error> run_snapshot(const Config& cfg,
   {
     auto done = ledger->query(
         "SELECT partition_id FROM lightbytes.snapshot_progress WHERE pipeline_id = $1",
-        {cfg.source.slot});
+        {cfg.pipeline_id()});
     if (!done) return std::unexpected(done.error());
     std::vector<std::string> done_ids;
     for (int i = 0; i < done->rows(); ++i) done_ids.emplace_back(done->get(i, 0));
@@ -309,7 +311,7 @@ std::expected<SnapshotStats, Error> run_snapshot(const Config& cfg,
       std::max(1, std::min<int>(opts.workers, static_cast<int>(todo.size())));
 
   const auto worker = [&](int id) {
-    auto src = pg::Conn::connect(cfg.source.dsn, ErrorClass::source_connectivity);
+    auto src = pg::Conn::connect(cfg.pg_source().dsn, ErrorClass::source_connectivity);
     if (!src) {
       std::lock_guard lock(mu);
       if (!failed.exchange(true)) first_error = src.error();
@@ -364,7 +366,7 @@ std::expected<SnapshotStats, Error> run_snapshot(const Config& cfg,
       if (auto r = dst->query(
               "INSERT INTO lightbytes.snapshot_progress (pipeline_id, partition_id, "
               "rows_copied) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-              {cfg.source.slot, part.id(), std::to_string(*rows)});
+              {cfg.pipeline_id(), part.id(), std::to_string(*rows)});
           !r) {
         (void)dst->query("ROLLBACK");
         std::lock_guard lock(mu);
@@ -396,7 +398,7 @@ std::expected<SnapshotStats, Error> run_snapshot(const Config& cfg,
   // re-copied partition impossible to silently duplicate, and what the CDC
   // apply path needs for MERGE/ON CONFLICT once the snapshot hands over.
   {
-    auto src_meta = pg::Conn::connect(cfg.source.dsn, ErrorClass::source_connectivity);
+    auto src_meta = pg::Conn::connect(cfg.pg_source().dsn, ErrorClass::source_connectivity);
     if (!src_meta) return std::unexpected(src_meta.error());
     std::vector<std::string> created;
     for (const auto& p : plan.partitions) {
@@ -453,20 +455,21 @@ std::expected<SnapshotStats, Error> run_snapshot(const Config& cfg,
   // Seed the CDC watermark at the consistent point: everything at or below it
   // is already in the destination, so CDC starts exactly where the copy ended.
   if (auto r = ledger->query(
-          "CREATE TABLE IF NOT EXISTS lightbytes.apply_progress ("
-          "  pipeline_id text PRIMARY KEY,"
-          "  last_applied_commit_lsn pg_lsn NOT NULL,"
-          "  last_batch_id bigint NOT NULL DEFAULT 0,"
-          "  updated_at timestamptz NOT NULL DEFAULT now())");
+          std::string(sink::apply_progress_ddl()));
       !r) {
     return std::unexpected(r.error());
   }
   if (auto r = ledger->query(
-          "INSERT INTO lightbytes.apply_progress (pipeline_id, last_applied_commit_lsn) "
-          "VALUES ($1, $2::pg_lsn) ON CONFLICT (pipeline_id) DO UPDATE SET "
-          "  last_applied_commit_lsn = GREATEST(lightbytes.apply_progress"
-          ".last_applied_commit_lsn, EXCLUDED.last_applied_commit_lsn)",
-          {cfg.source.slot, stats.consistent_point.to_string()});
+          "INSERT INTO lightbytes.apply_progress "
+          "  (pipeline_id, last_applied_commit_lsn, position_kind, last_applied_position) "
+          "VALUES ($1, $2::pg_lsn, 1, $2) ON CONFLICT (pipeline_id) DO UPDATE SET "
+          "  last_applied_commit_lsn = GREATEST(coalesce(lightbytes.apply_progress"
+          ".last_applied_commit_lsn, '0/0'::pg_lsn), EXCLUDED.last_applied_commit_lsn), "
+          "  last_applied_position = CASE WHEN EXCLUDED.last_applied_commit_lsn >= "
+          "      coalesce(lightbytes.apply_progress.last_applied_commit_lsn, '0/0'::pg_lsn) "
+          "    THEN EXCLUDED.last_applied_position "
+          "    ELSE lightbytes.apply_progress.last_applied_position END",
+          {cfg.pipeline_id(), stats.consistent_point.to_string()});
       !r) {
     return std::unexpected(r.error());
   }

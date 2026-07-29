@@ -1,0 +1,19 @@
+# Parquet's magic, at both ends of every file. Without it the fuzzer almost never gets past the
+# first check and the Thrift parser — the part that walks a nested structure — goes unexercised.
+magic="PAR1"
+# Thrift compact field headers the footer is built from: (delta << 4) | type. These are the bytes
+# that decide how the rest of the document is read, so they are worth having in the corpus.
+f1_i32="\x15"
+f1_i64="\x16"
+f1_binary="\x18"
+f1_list="\x19"
+f1_struct="\x1c"
+stop="\x00"
+# A list header: (count << 4) | elem_type, plus the count-15 escape that switches to a varint.
+list_struct="\x1c"
+list_escape="\xfc"
+# zstd's frame magic, since a page body may be compressed and the declared size is taken on trust.
+zstd="\x28\xb5\x2f\xfd"
+# Level-run headers at bit width 1: RLE (low bit 0) and bit-packed (low bit 1).
+rle_run="\x06"
+packed_run="\x03"

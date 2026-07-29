@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "lb/error.hpp"
+#include "lb/schema.hpp"
 
 namespace lb {
 
@@ -20,6 +21,31 @@ struct SourcePostgres {
   std::string dsn;
   std::string publication;
   std::string slot;
+};
+
+struct SourceMysql {
+  std::string host = "127.0.0.1";
+  std::uint16_t port = 3306;
+  std::string user;
+  std::string password;
+  // Optional: restricts the connection's default database, not what is replicated.
+  // The binlog is server-wide, so table selection is client-side via [tables].
+  std::string database;
+  // Must be unique among everything replicating from this server; a collision makes
+  // the server disconnect one of them, intermittently.
+  std::uint32_t server_id = 0;
+  std::string tls = "preferred";
+  std::string tls_ca_file;
+};
+
+struct PipelineSection {
+  // The name this pipeline is known by in the destination: the key for the
+  // progress row, the snapshot ledger, `status`, and the heartbeat.
+  //
+  // Empty means "use the Postgres slot name", which is what every existing
+  // deployment is already keyed by — so this can be introduced without
+  // migrating anyone. Sources with no slot to borrow a name from must set it.
+  std::string name;
 };
 
 struct SinkPostgres {
@@ -36,6 +62,117 @@ struct SinkSnowflake {
   std::string mode = "file";  // file | streaming
   std::string merge_interval = "5m";
 };
+
+struct SinkS3 {
+  std::string bucket;
+  std::string prefix;
+  std::string region = "us-east-1";
+  // Empty means real S3. Set for an S3-compatible service (MinIO, or GCS's XML
+  // interoperability endpoint).
+  std::string endpoint;
+  // "auto" derives it from whether an endpoint was given — a custom endpoint is
+  // usually a bare host or IP, where a bucket-prefixed hostname does not resolve.
+  std::string addressing = "auto";  // auto | path | virtual
+  // Empty falls back to AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY /
+  // AWS_SESSION_TOKEN, so credentials need not be written into a config file.
+  std::string access_key_id;
+  std::string secret_access_key;
+  std::string session_token;
+};
+
+struct SinkClickHouse {
+  std::string url = "http://127.0.0.1:8123";
+  std::string database = "cdc";
+  std::string user = "default";
+  // Empty falls back to LB_CLICKHOUSE_PASSWORD.
+  std::string password;
+};
+
+struct SinkBigQuery {
+  std::string project;
+  std::string dataset = "cdc";
+  // Path to a service-account JSON key. Empty falls back to
+  // GOOGLE_APPLICATION_CREDENTIALS, which is the variable every other Google tool reads.
+  std::string credentials_file;
+  // GCS staging. The bucket must be in the same region as the dataset — a load job across
+  // regions fails, and the message names neither.
+  std::string staging_bucket;
+  std::string staging_prefix = "lightbytes/";
+  // GCS HMAC keys, for the S3-compatible XML upload path. Empty falls back to
+  // LB_GCS_ACCESS_KEY / LB_GCS_SECRET_KEY.
+  std::string hmac_access_key;
+  std::string hmac_secret_key;
+};
+
+struct SinkDatabricks {
+  // e.g. "https://dbc-1234abcd-5678.cloud.databricks.com"
+  std::string workspace_url;
+  std::string warehouse_id;
+  std::string catalog = "main";
+  std::string schema_name = "cdc";
+  // Personal access token. Empty falls back to LB_DATABRICKS_TOKEN.
+  std::string token;
+  // A Unity Catalog volume path for staging, e.g. "/Volumes/main/cdc/staging".
+  std::string volume_path;
+};
+
+struct SinkIceberg {
+  // Object store holding the table.
+  std::string bucket;
+  std::string prefix = "warehouse";
+  std::string region = "us-east-1";
+  std::string endpoint;              // set for MinIO and other S3-compatible stores
+  std::string addressing = "auto";   // auto | path | virtual
+  std::string access_key_id;
+  std::string secret_access_key;
+  std::string session_token;
+
+  // "filesystem" commits by conditional PUT on the metadata pointer and needs no service;
+  // "rest" delegates atomicity to an Iceberg REST catalog.
+  std::string catalog = "filesystem";
+  std::string namespace_ = "cdc";
+  std::string table;
+  // REST only.
+  std::string rest_uri;
+  std::string rest_token;
+  std::string warehouse;
+  // Stable across restarts on purpose: a fresh uuid each start would make every run look like
+  // a different table to a reader that caches by uuid.
+  std::string table_uuid;
+
+  // How an update or a delete is expressed. This is the single most consequential choice for
+  // this sink and it cannot be changed for a table that already has data, because readers
+  // resolve whatever delete files they find — so the option is required rather than defaulted
+  // silently, and `check` explains the trade.
+  //
+  //   "equality"      — a file of KEY VALUES per change. Cheapest to write (no read of the
+  //                     table at all, which is why Flink does it) and the only mode a CDC
+  //                     pipeline can sustain at a high change rate. Worst to read: every reader
+  //                     anti-joins on key against every newer delete file. LEAST PORTABLE —
+  //                     pyiceberg cannot read these at all (apache/iceberg#6568).
+  //   "position"      — a file of (data file, row position) per change. Cheap to read, widely
+  //                     supported. Needs to know where the old row physically lives.
+  //   "copy-on-write" — rewrite every data file containing an affected row. Universally
+  //                     readable, zero read overhead, and write amplification proportional to
+  //                     file size rather than change volume.
+  std::string delete_mode = "equality";
+
+  // Where this table's files live within the bucket.
+  std::string table_prefix() const {
+    std::string p = prefix;
+    if (!p.empty() && p.back() == '/') p.pop_back();
+    return (p.empty() ? "" : p + "/") + namespace_ + "/" + table;
+  }
+};
+
+// Whether a delete mode is implemented, and what it needs if not. Separate from validation so
+// `check` can explain the trade to an operator rather than only refusing a bad value.
+struct DeleteModeSupport {
+  bool known = false;
+  bool implemented = false;
+  std::string note;
+};
+DeleteModeSupport iceberg_delete_mode_support(const std::string& mode);
 
 struct TablesConfig {
   std::vector<std::string> include;
@@ -67,9 +204,21 @@ struct RecoveryConfig {
 };
 
 struct Config {
+  SourceKind source_kind = SourceKind::postgres;
+  // Valid when source_kind == postgres. Stays a concrete member rather than a
+  // variant while there is only one source: the accessor below is what other
+  // sources will change, so the call sites move once, not twice.
   SourcePostgres source;
+  // Valid when source_kind == mysql.
+  SourceMysql source_mysql;
+  PipelineSection pipeline;
   std::optional<SinkPostgres> sink_postgres;
   std::optional<SinkSnowflake> sink_snowflake;
+  std::optional<SinkS3> sink_s3;
+  std::optional<SinkClickHouse> sink_clickhouse;
+  std::optional<SinkBigQuery> sink_bigquery;
+  std::optional<SinkDatabricks> sink_databricks;
+  std::optional<SinkIceberg> sink_iceberg;
   TablesConfig tables;
   Limits limits;
   HeartbeatConfig heartbeat;
@@ -80,6 +229,17 @@ struct Config {
   // Semantic checks that need no network: required fields, slot name syntax,
   // at least one sink, parsable memory limit, known snowflake mode.
   std::expected<void, Error> validate() const;
+
+  // The single identity everything in the destination is keyed by. Defaults to
+  // the slot name so existing progress rows keep matching.
+  const std::string& pipeline_id() const {
+    return pipeline.name.empty() ? source.slot : pipeline.name;
+  }
+
+  // The Postgres source settings. Asserted rather than checked because
+  // `validate()` has already rejected a config whose kind and settings disagree.
+  const SourcePostgres& pg_source() const { return source; }
+  const SourceMysql& mysql_source() const { return source_mysql; }
 };
 
 // "auto" -> nullopt; otherwise parses "512MiB" / "4GiB" / "1073741824" into bytes.

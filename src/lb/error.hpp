@@ -30,6 +30,11 @@ enum class ErrorClass : int {
   // once.
   recon_mismatch = 21,       // the comparison ran and the two sides differ
   recon_incomparable = 22,   // it could not run: keys disagree, or a column is not comparable
+
+  // Control plane (DESIGN §18). Distinct from sink_connectivity because the
+  // remedy is completely different: nothing is wrong with the pipeline, there
+  // is simply no `lightbytes serve` listening.
+  control_unreachable = 23,
 };
 
 constexpr std::string_view to_string(ErrorClass c) {
@@ -48,6 +53,7 @@ constexpr std::string_view to_string(ErrorClass c) {
     case ErrorClass::internal: return "internal";
     case ErrorClass::recon_mismatch: return "recon_mismatch";
     case ErrorClass::recon_incomparable: return "recon_incomparable";
+    case ErrorClass::control_unreachable: return "control_unreachable";
   }
   return "unknown";
 }

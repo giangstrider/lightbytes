@@ -30,10 +30,11 @@ std::vector<std::string> get_string_array(const toml::table& t, std::string_view
 
 }  // namespace
 
+std::expected<Config, Error> parse(const toml::table& root, const std::string& path);
+
 std::expected<Config, Error> Config::load(const std::string& path) {
-  toml::table root;
   try {
-    root = toml::parse_file(path);
+    return parse(toml::parse_file(path), path);
   } catch (const toml::parse_error& e) {
     return std::unexpected(Error{
         ErrorClass::config,
@@ -42,6 +43,27 @@ std::expected<Config, Error> Config::load(const std::string& path) {
     return std::unexpected(
         Error{ErrorClass::config, "cannot read " + path + ": " + e.what()});
   }
+}
+
+// Parsing a config held in memory rather than on disk. The control plane needs
+// it: a pipeline created entirely through the dashboard has TOML and no file,
+// and reporting what it is made of should not require writing one out first —
+// least of all on a GET.
+std::expected<Config, Error> Config::parse_toml(std::string_view text,
+                                               const std::string& label) {
+  try {
+    return parse(toml::parse(text), label);
+  } catch (const toml::parse_error& e) {
+    return std::unexpected(Error{ErrorClass::config,
+                                 "cannot parse " + label + ": " + std::string(e.description())});
+  } catch (const std::exception& e) {
+    return std::unexpected(Error{ErrorClass::config, "cannot read " + label + ": " + e.what()});
+  }
+}
+
+// The shared body. Not on the class: it would drag toml++ into every header
+// that includes config.hpp.
+std::expected<Config, Error> parse(const toml::table& root, const std::string& path) {
   Config cfg;
 
   if (const auto* pipe = root.get_as<toml::table>("pipeline")) {

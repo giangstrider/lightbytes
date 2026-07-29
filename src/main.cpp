@@ -5,8 +5,12 @@
 #include <expected>
 #include <string>
 
+#include <cstdlib>
+
 #include "lb/check.hpp"
 #include "lb/config.hpp"
+#include "lb/control/client.hpp"
+#include "lb/control/serve.hpp"
 #include "lb/error.hpp"
 #include "lb/pipeline.hpp"
 #include "lb/recon/run.hpp"
@@ -39,6 +43,10 @@ void print_usage() {
       "  resync        rebuild one table and swap it in (--table schema.name)\n"
       "  status        show lag, watermarks, slot health\n"
       "  doctor        explain current alerts with remediation\n"
+      "  serve         control plane: dashboard + JSON API on 127.0.0.1:7644\n"
+      "  pipelines     list pipelines registered with a running `serve`\n"
+      "  jobs          list jobs (jobs show <id>, jobs log <id>)\n"
+      "  start/stop    start a job on a pipeline, or stop one by id\n"
       "  inspect       show one relation's schema (--table, --side left|right)\n"
       "  recon schema  compare two schemas (only what differs; --all for every column)\n"
       "  recon keys    compare membership by key: in left not right, and back\n"
@@ -104,6 +112,16 @@ struct Args {
   std::string adopt_schema;
   std::string resume_from;
   std::string key_range;
+  // Control plane.
+  std::string state_path = "lightbytes.db";
+  std::string bind_address = "127.0.0.1";
+  std::string token;
+  std::string host = "127.0.0.1";
+  std::uint16_t control_port = 7644;
+  bool stop_jobs_on_exit = false;
+  std::string pipeline;
+  std::string verb;
+  std::vector<std::string> rest;  // positional arguments after the verb
 };
 
 Args parse_args(int argc, char** argv) {
@@ -115,6 +133,13 @@ Args parse_args(int argc, char** argv) {
   if (argc >= 3 && args.command == "recon" && argv[2][0] != '-') {
     args.subcommand = argv[2];
     first_flag = 3;
+  }
+  // `jobs show 7`, `stop 7`, `start main run` — the control verbs take bare
+  // positional arguments, which the flag loop below would otherwise ignore.
+  if (args.command == "jobs" || args.command == "start" || args.command == "stop" ||
+      args.command == "pipelines") {
+    for (int i = 2; i < argc && argv[i][0] != '-'; ++i) args.rest.emplace_back(argv[i]);
+    first_flag = 2 + static_cast<int>(args.rest.size());
   }
   for (int i = first_flag; i < argc; ++i) {
     if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) args.config_path = argv[i + 1];
@@ -189,8 +214,32 @@ Args parse_args(int argc, char** argv) {
     if (std::strcmp(argv[i], "--recheck-after") == 0 && i + 1 < argc) {
       args.recheck_after = static_cast<int>(std::strtol(argv[i + 1], nullptr, 10));
     }
+    if (std::strcmp(argv[i], "--state") == 0 && i + 1 < argc) args.state_path = argv[i + 1];
+    if (std::strcmp(argv[i], "--listen") == 0 && i + 1 < argc) args.bind_address = argv[i + 1];
+    if (std::strcmp(argv[i], "--token") == 0 && i + 1 < argc) args.token = argv[i + 1];
+    if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) args.host = argv[i + 1];
+    if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+      args.control_port = static_cast<std::uint16_t>(std::strtoul(argv[i + 1], nullptr, 10));
+    }
+    if (std::strcmp(argv[i], "--stop-jobs") == 0) args.stop_jobs_on_exit = true;
+    if (std::strcmp(argv[i], "--pipeline") == 0 && i + 1 < argc) args.pipeline = argv[i + 1];
+  }
+  // A token on the command line is visible in `ps` to every user on the box, so
+  // the environment variable is the documented way and takes over when no flag
+  // is given.
+  if (args.token.empty()) {
+    if (const char* env = std::getenv("LB_CONTROL_TOKEN"); env != nullptr) args.token = env;
   }
   return args;
+}
+
+lb::control::ClientOptions client_options(const Args& args) {
+  lb::control::ClientOptions o;
+  o.host = args.host;
+  o.port = args.control_port;
+  o.token = args.token;
+  o.json = args.json;
+  return o;
 }
 
 lb::recon::Options recon_options(const Args& args) {
@@ -586,6 +635,41 @@ int main(int argc, char** argv) {
   }
   if (args.command == "recon") {
     return cmd_recon(args);
+  }
+  if (args.command == "serve") {
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+    lb::control::ServeOptions opts;
+    opts.state_path = args.state_path;
+    opts.port = args.control_port;
+    opts.bind_address = args.bind_address;
+    opts.token = args.token;
+    opts.verbose = args.verbose;
+    opts.stop_jobs_on_exit = args.stop_jobs_on_exit;
+    return lb::control::run_serve(opts, g_stop);
+  }
+  if (args.command == "pipelines") {
+    return lb::control::cmd_pipelines(client_options(args));
+  }
+  if (args.command == "jobs") {
+    return lb::control::cmd_jobs(client_options(args), args.rest);
+  }
+  if (args.command == "start") {
+    // `lightbytes start <pipeline> [verb]`, defaulting to the streaming verb —
+    // "start a pipeline" means `run` to everyone who types it.
+    if (args.rest.empty()) {
+      std::fprintf(stderr, "start: which pipeline? usage: lightbytes start <pipeline> [verb]\n");
+      return lb::exit_code(lb::ErrorClass::config);
+    }
+    const std::string verb = args.rest.size() > 1 ? args.rest[1] : "run";
+    return lb::control::cmd_job_start(client_options(args), args.rest[0], verb, args.table);
+  }
+  if (args.command == "stop") {
+    if (args.rest.empty()) {
+      std::fprintf(stderr, "stop: which job? usage: lightbytes stop <job-id>\n");
+      return lb::exit_code(lb::ErrorClass::config);
+    }
+    return lb::control::cmd_job_stop(client_options(args), args.rest[0]);
   }
   if (args.command == "cutover") {
     std::fprintf(stderr, "lightbytes %s: not implemented yet (M0 harness)\n",

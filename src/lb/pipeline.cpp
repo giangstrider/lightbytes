@@ -160,10 +160,17 @@ std::expected<PipelineStats, Error> run_pipeline(const Config& cfg,
   // failure must never stop replication, only lose observability.
   std::optional<AdminServer> admin;
   if (opts.admin_port > 0) {
-    auto server = AdminServer::start(opts.admin_port, [](std::string_view path) -> std::string {
-      if (path == "/metrics") return MetricsRegistry::global().render();
-      if (path == "/healthz") return "ok\n";
-      return {};
+    AdminServer::Options admin_opts;
+    admin_opts.port = opts.admin_port;
+    auto server = AdminServer::start(admin_opts, [](const HttpServerRequest& req) {
+      // Byte for byte what this served before the listener grew a control API:
+      // these two are a shipped Prometheus contract.
+      if (req.path == "/metrics") {
+        return HttpServerResponse{200, "text/plain; version=0.0.4",
+                                  MetricsRegistry::global().render(), {}};
+      }
+      if (req.path == "/healthz") return HttpServerResponse::text(200, "ok\n");
+      return HttpServerResponse::text(404, "no such endpoint\n");
     });
     if (server) {
       admin = std::move(*server);
